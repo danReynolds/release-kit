@@ -133,12 +133,14 @@ Future<({Diagnostic? diagnostic, List<Diagnostic> warnings})> _packageArchiveTo(
       'dart',
       ['pub', 'publish', '--to-archive', archive.path],
       workingDirectory: directory,
-      environment: const {'PUB_SUMMARY_ONLY': '0'},
+      environment: const {'PUB_SUMMARY_ONLY': '0', 'NO_COLOR': '1'},
     );
   } finally {
     consumer.deleteSync(recursive: true);
   }
-  final validation = '${packaged.stdout}\n${packaged.stderr}'.trim();
+  final validation = '${packaged.stdout}\n${packaged.stderr}'
+      .replaceAll(RegExp(r'\x1B\[[0-9;?]*[ -/]*[@-~]'), '')
+      .trim();
   context.attach(
     'pub-package-${project.name}.txt',
     '$resolvedAs\n\n$validation',

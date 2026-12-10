@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import '../builds/capability.dart';
+import '../builds/dart_native.dart';
 import '../builds/macos_identity.dart';
 import '../engine/assets.dart';
 import '../engine/changelog.dart';
@@ -513,7 +514,7 @@ class ReleaseCommand {
     }
     if (run.recovering) return true;
     if (!check.reusable) {
-      if (_refuseIfUnfinishable(unit) case final refusal?) {
+      if (await _refuseIfUnfinishable(unit) case final refusal?) {
         return refuse(refusal, Stop.refused);
       }
     }
@@ -702,7 +703,7 @@ class ReleaseCommand {
 
   /// Refuses what this machine cannot finish, before any work rather than at
   /// the last step.
-  Diagnostic? _refuseIfUnfinishable(ResolvedUnit unit) {
+  Future<Diagnostic?> _refuseIfUnfinishable(ResolvedUnit unit) async {
     if (!unit.shipsBinaries) return null;
 
     // The same capabilities the chain will build with — a second detect()
@@ -714,7 +715,14 @@ class ReleaseCommand {
     // list and parsed it back apart two lines later carried an arm for a
     // shape its own encoder could not produce.
     final byReason = <String, List<String>>{};
+    final envImage = _refreshEnvironment()['RK_DART_BUILD_IMAGE'];
     for (final project in unit.projects) {
+      final hasHooks = projectUsesDartBuildHooks(
+        project,
+        tree,
+        resolution: resolution,
+        workspaceRoot: git.root,
+      );
       for (final platform in project.binaryPlatforms) {
         final resolved = capabilities.resolve(platform);
         if (!resolved.canProduce) {
@@ -724,6 +732,70 @@ class ReleaseCommand {
                 () => [],
               )
               .add(platform);
+          continue;
+        }
+        if (hasHooks &&
+            platform.startsWith('linux-') &&
+            platform != capabilities.hostPlatform) {
+          final runtime = await capabilities.containerRuntime();
+          final explicitImage = (envImage != null && envImage.isNotEmpty)
+              ? envImage
+              : project.linuxBuildImage;
+          final hasImageConfig =
+              explicitImage != null || project.linuxDockerfile != null;
+          if (runtime == null && !hasImageConfig) {
+            byReason
+                .putIfAbsent(
+                  'native hooks need Docker or Podman running and a Linux '
+                  'build image — start Docker Desktop (or podman) and declare '
+                  'binary.linux_dockerfile or binary.linux_build_image in '
+                  'release.toml (or set RK_DART_BUILD_IMAGE)',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
+          if (runtime == null) {
+            byReason
+                .putIfAbsent(
+                  'native hooks need Docker or Podman running on this host — '
+                  'start Docker Desktop (or podman) and re-run',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
+          if (!hasImageConfig) {
+            byReason
+                .putIfAbsent(
+                  'native hooks need a Linux build image — declare '
+                  'binary.linux_dockerfile or binary.linux_build_image in '
+                  'release.toml (or set RK_DART_BUILD_IMAGE)',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
+          if (explicitImage != null) {
+            final tag = expandLinuxBuildImage(explicitImage, platform);
+            final present = await tools.run(runtime, [
+              'image',
+              'inspect',
+              '--format',
+              '{{.Id}}',
+              tag,
+            ]);
+            if (!present.ok) {
+              byReason
+                  .putIfAbsent(
+                    'Linux build image "$tag" is not built locally — build or '
+                    'pull it, or switch to binary.linux_dockerfile in '
+                    'release.toml',
+                    () => [],
+                  )
+                  .add(platform);
+            }
+          }
         }
       }
     }

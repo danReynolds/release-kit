@@ -130,6 +130,23 @@ class StatusCommand {
       nextCommand = repositoryWide
           ? 'rk $verb'
           : 'rk $verb ${unfinished.single.unit.name}';
+    } else if (uniqueIssues.isNotEmpty &&
+        uniqueIssues.every((issue) => issue.diagnostic.code == 'RK-MONO-004')) {
+      // In a multi-unit repository where some units are already released (with
+      // post-release edits) and other units are clean and unreleased, still
+      // point the operator to the ready unreleased unit(s).
+      final readyUnits = [
+        for (final snapshot in unfinished)
+          if (!snapshot.sourceVersionAlreadyReleased && snapshot.issues.isEmpty)
+            snapshot,
+      ];
+      if (readyUnits.length == 1) {
+        final target = readyUnits.single;
+        final verb = readyToRelease(target) ? 'release' : 'stage';
+        if (verb == 'stage' || !target.observed.releasesAfterSibling) {
+          nextCommand = 'rk $verb ${target.unit.name}';
+        }
+      }
     }
     return StatusSnapshot(
       units: snapshots,

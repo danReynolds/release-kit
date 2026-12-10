@@ -95,6 +95,10 @@ Map<String, Object?> stagePlanFor(ResolvedUnit unit, String? repository) => {
         'targets': project.publish.map((target) => target.configName).toList()
           ..sort(),
         'binary_platforms': [...project.binaryPlatforms]..sort(),
+        if (project.linuxBuildImage case final image?)
+          'linux_build_image': image,
+        if (project.linuxDockerfile case final dockerfile?)
+          'linux_dockerfile': dockerfile,
         if (project.buildsAssets) 'build': project.build,
         if (project.buildsAssets) 'assets': project.assets,
       },

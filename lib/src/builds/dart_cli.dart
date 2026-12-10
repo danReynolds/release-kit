@@ -20,6 +20,9 @@ class DartCliBuilder {
     this.compilerExecutable = 'dart',
     this.nativeBuildTool,
     this.nativeBuildImage,
+    this.nativeBuildDockerfile,
+    this.projectName,
+    this.linuxPubCacheDir,
   });
 
   final Tools tools;
@@ -29,6 +32,9 @@ class DartCliBuilder {
   final String compilerExecutable;
   final String? nativeBuildTool;
   final String? nativeBuildImage;
+  final String? nativeBuildDockerfile;
+  final String? projectName;
+  final String? linuxPubCacheDir;
 
   /// Compiles [entryPoint] for [platform], writing to [output].
   Future<BuildOutcome> build({
@@ -39,6 +45,7 @@ class DartCliBuilder {
     String? repositoryRoot,
     required String expectedVersion,
     Map<String, String> defines = const {},
+    bool? knownNativeHooks,
     void Function(DartBuildEvent event)? onProgress,
   }) async {
     // The caller refuses an unproducible platform with a diagnostic before
@@ -46,7 +53,12 @@ class DartCliBuilder {
     final capability = capabilities.resolve(platform);
     final sourceRoot = repositoryRoot ?? workingDirectory;
     final locked = dartBuildIsLocked(workingDirectory, sourceRoot);
-    if (dartBuildFile(workingDirectory, sourceRoot, 'pubspec.yaml') != null) {
+    final skipHostPubGet =
+        knownNativeHooks == true &&
+        platform != capabilities.hostPlatform &&
+        platform.startsWith('linux-');
+    if (!skipHostPubGet &&
+        dartBuildFile(workingDirectory, sourceRoot, 'pubspec.yaml') != null) {
       final resolved = await tools.run(compilerExecutable, [
         'pub',
         'get',
@@ -59,7 +71,8 @@ class DartCliBuilder {
         );
       }
     }
-    if (hasDartBuildHooks(workingDirectory, sourceRoot)) {
+    if (knownNativeHooks == true ||
+        hasDartBuildHooks(workingDirectory, sourceRoot)) {
       return _buildNative(
         platform: platform,
         entryPoint: entryPoint,
@@ -147,6 +160,7 @@ class DartCliBuilder {
     String expectedVersion,
     void Function(DartBuildEvent)? onProgress, {
     String? image,
+    String? imageId,
   }) async {
     final capability = capabilities.resolve(platform);
     final output = '$root/${artifact.entryPoint}';
@@ -163,6 +177,8 @@ class DartCliBuilder {
         output,
         unproven: capability.reason ?? noContainerRuntime,
         artifact: artifact,
+        buildImage: image,
+        buildImageId: imageId,
       );
     }
 
@@ -177,7 +193,12 @@ class DartCliBuilder {
     );
     if (smoke != null) return smoke;
 
-    return BuildOutcome.built(output, artifact: artifact);
+    return BuildOutcome.built(
+      output,
+      artifact: artifact,
+      buildImage: image,
+      buildImageId: imageId,
+    );
   }
 
   Future<BuildOutcome> _buildNative({
@@ -196,12 +217,39 @@ class DartCliBuilder {
       final compiler = compilerExecutable == 'dart'
           ? DartSdk.ambient().executable
           : compilerExecutable;
-      final image =
-          (nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'])
-              ?.replaceAll(
-                '{arch}',
-                platform.endsWith('-x64') ? 'amd64' : 'arm64',
-              );
+      String? image;
+      String? imageId;
+      if (platform != capabilities.hostPlatform &&
+          platform.startsWith('linux-')) {
+        final runtime = await capabilities.containerRuntime();
+        if (runtime != null) {
+          final resolved = await ensureLinuxBuildImage(
+            tools: tools,
+            runtime: runtime,
+            platform: platform,
+            repositoryRoot: repositoryRoot,
+            projectName: projectName ?? _fileNameOf(output),
+            envImage: Platform.environment['RK_DART_BUILD_IMAGE'],
+            configImage: nativeBuildImage,
+            dockerfile: nativeBuildDockerfile,
+            onBuildImage: () => onProgress?.call(DartBuildEvent.preparingImage),
+          );
+          if (resolved.problem != null) {
+            return BuildOutcome.failed(
+              resolved.problem!,
+              transcript: resolved.transcript,
+            );
+          }
+          image = resolved.image;
+          imageId = resolved.imageId;
+        }
+      } else {
+        final configured =
+            Platform.environment['RK_DART_BUILD_IMAGE'] ?? nativeBuildImage;
+        if (configured != null && configured.isNotEmpty) {
+          image = expandLinuxBuildImage(configured, platform);
+        }
+      }
       final result = await buildDartNative(
         tools: tools,
         capabilities: capabilities,
@@ -215,6 +263,7 @@ class DartCliBuilder {
         locked: locked,
         helper: nativeBuildTool ?? Platform.environment['RK_DART_BUILD_TOOL'],
         image: image,
+        pubCacheDir: linuxPubCacheDir,
       );
       if (result is NativeHelperUnready) {
         return BuildOutcome.failed(
@@ -233,10 +282,25 @@ class DartCliBuilder {
       final sourceName = _fileNameOf(
         entryPoint,
       ).replaceFirst(RegExp(r'\.dart$'), '');
+      final targetName = _fileNameOf(output);
       final sourceEntry = 'bin/$sourceName${macos ? '.aot' : ''}';
-      final libraries = dartNativeLibraries(bundle, sourceEntry);
+      final rawLibraries = dartNativeLibraries(bundle, sourceEntry);
+      // Dart 3.14+ Linux `dart build cli` emits `lib/libdartaot<entry>.so`
+      // resolved from the invoked executable's basename. When the shipped
+      // command name differs from the entrypoint file name, rename the AOT
+      // shared library to match the command name.
+      final aotLibSource = 'libdartaot$sourceName.so';
+      final aotLibTarget = 'libdartaot$targetName.so';
+      final renameAotLib =
+          !macos &&
+          sourceName != targetName &&
+          rawLibraries.contains(aotLibSource);
+      final libraries = [
+        for (final name in rawLibraries)
+          renameAotLib && name == aotLibSource ? aotLibTarget : name,
+      ]..sort();
       final artifact = BinaryArtifact.nativeBundle(
-        _fileNameOf(output),
+        targetName,
         macos: macos,
         libraries: libraries,
       );
@@ -247,10 +311,13 @@ class DartCliBuilder {
       }
 
       copy(sourceEntry, macos ? artifact.module : artifact.entryPoint);
-      for (final name in libraries) {
+      for (final name in rawLibraries) {
+        final destName = renameAotLib && name == aotLibSource
+            ? aotLibTarget
+            : name;
         copy(
           'lib/$name',
-          macos ? 'lib/${artifact.command}/lib/$name' : 'lib/$name',
+          macos ? 'lib/${artifact.command}/lib/$destName' : 'lib/$destName',
         );
       }
       if (macos) {
@@ -296,6 +363,7 @@ class DartCliBuilder {
         expectedVersion,
         onProgress,
         image: image,
+        imageId: imageId,
       );
     } on FileSystemException catch (error) {
       return BuildOutcome.failed(
@@ -412,6 +480,10 @@ class DartCliBuilder {
       result = await tools.run(runtime, [
         'run',
         '--rm',
+        '--network=none',
+        '--read-only',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
         '--platform',
         'linux/${target.arch == 'x64' ? 'amd64' : 'arm64'}',
         '-v',
@@ -458,7 +530,7 @@ class DartCliBuilder {
   }
 }
 
-enum DartBuildEvent { testing }
+enum DartBuildEvent { preparingImage, testing }
 
 class BuildOutcome {
   const BuildOutcome._(
@@ -467,19 +539,32 @@ class BuildOutcome {
     this.unproven,
     this.transcript,
     this.artifact,
+    this.buildImage,
+    this.buildImageId,
   });
 
   const BuildOutcome.built(
     String path, {
     String? unproven,
     BinaryArtifact? artifact,
-  }) : this._(path, null, unproven: unproven, artifact: artifact);
+    String? buildImage,
+    String? buildImageId,
+  }) : this._(
+         path,
+         null,
+         unproven: unproven,
+         artifact: artifact,
+         buildImage: buildImage,
+         buildImageId: buildImageId,
+       );
   const BuildOutcome.failed(String problem, {String? transcript})
     : this._(null, problem, transcript: transcript);
 
   final String? path;
   final String? problem;
   final BinaryArtifact? artifact;
+  final String? buildImage;
+  final String? buildImageId;
 
   /// The whole of what the tool said, carried to whoever reports this.
   ///

@@ -3,6 +3,9 @@ import 'dart:io';
 
 import 'package:yaml/yaml.dart';
 
+import '../transforms/digest.dart';
+import '../engine/resolve.dart';
+import '../engine/source_tree.dart';
 import '../engine/tools.dart';
 import 'capability.dart';
 
@@ -15,39 +18,203 @@ bool hasDartBuildHooks(String directory, String repositoryRoot) {
     '.dart_tool/package_config.json',
   );
   if (config == null) return false;
-  final packages =
-      (jsonDecode(config.readAsStringSync()) as Map)['packages'] as List;
-  final roots = {
-    for (final package in packages)
-      package['name'] as String: Directory.fromUri(
-        config.uri.resolve(package['rootUri'] as String),
-      ).uri,
-  };
-  final graph =
-      jsonDecode(
-            File.fromUri(
-              config.uri.resolve('package_graph.json'),
-            ).readAsStringSync(),
-          )
-          as Map;
-  final dependencies = {
-    for (final package in graph['packages'] as List)
-      package['name'] as String: (package['dependencies'] as List)
-          .cast<String>(),
-  };
-  final pubspec = dartBuildFile(directory, repositoryRoot, 'pubspec.yaml')!;
-  final name = (loadYaml(pubspec.readAsStringSync()) as Map)['name'] as String;
-  final pending = [name];
-  final visited = <String>{};
-  while (pending.isNotEmpty) {
-    final package = pending.removeLast();
-    if (!visited.add(package)) continue;
-    if (File.fromUri(roots[package]!.resolve('hook/build.dart')).existsSync()) {
-      return true;
+  final graphFile = File.fromUri(config.uri.resolve('package_graph.json'));
+  if (!graphFile.existsSync()) return false;
+  try {
+    final packages =
+        (jsonDecode(config.readAsStringSync()) as Map)['packages'] as List;
+    final roots = {
+      for (final package in packages)
+        package['name'] as String: Directory.fromUri(
+          config.uri.resolve(package['rootUri'] as String),
+        ).uri,
+    };
+    final graph = jsonDecode(graphFile.readAsStringSync()) as Map;
+    final dependencies = {
+      for (final package in graph['packages'] as List)
+        package['name'] as String: (package['dependencies'] as List)
+            .cast<String>(),
+    };
+    final pubspec = dartBuildFile(directory, repositoryRoot, 'pubspec.yaml');
+    if (pubspec == null) return false;
+    final name =
+        (loadYaml(pubspec.readAsStringSync()) as Map)['name'] as String?;
+    if (name == null) return false;
+    final pending = [name];
+    final visited = <String>{};
+    while (pending.isNotEmpty) {
+      final package = pending.removeLast();
+      if (!visited.add(package)) continue;
+      final root = roots[package];
+      if (root != null &&
+          File.fromUri(root.resolve('hook/build.dart')).existsSync()) {
+        return true;
+      }
+      pending.addAll(dependencies[package] ?? const []);
     }
-    pending.addAll(dependencies[package] ?? const []);
+    return false;
+  } on Object {
+    return false;
+  }
+}
+
+/// Cheap, zero-side-effect check for whether [project] uses Dart native build
+/// hooks — used during preflight before any private staging work begins.
+///
+/// Checks the project's own `hook/build.dart`, transitive workspace/path
+/// sibling `hook/build.dart` files in [tree] / [resolution], and (when present
+/// on disk) the workspace's resolved `.dart_tool/package_config.json`.
+bool projectUsesDartBuildHooks(
+  ResolvedProject project,
+  SourceTree tree, {
+  Resolution? resolution,
+  String? workspaceRoot,
+}) {
+  if (tree.exists(project.fileAt('hook/build.dart'))) return true;
+  if (resolution != null) {
+    final byName = {
+      for (final member in resolution.allProjects) member.name: member,
+    };
+    final visited = <String>{project.name};
+    final pending = <ResolvedProject>[project];
+    while (pending.isNotEmpty) {
+      final current = pending.removeLast();
+      for (final dep in current.pubspec.dependencies.keys) {
+        if (!visited.add(dep)) continue;
+        final sibling = byName[dep];
+        if (sibling == null) continue;
+        if (tree.exists(sibling.fileAt('hook/build.dart'))) return true;
+        pending.add(sibling);
+      }
+    }
+  }
+  if (workspaceRoot != null) {
+    final projectDir = project.directoryIn(workspaceRoot);
+    if (hasDartBuildHooks(projectDir, workspaceRoot)) return true;
   }
   return false;
+}
+
+/// Expands `{arch}` in a container image reference to `amd64` (`linux-x64`) or
+/// `arm64` (`linux-arm64`).
+String expandLinuxBuildImage(String template, String platform) => template
+    .replaceAll('{arch}', platform.endsWith('-x64') ? 'amd64' : 'arm64');
+
+/// Deterministic local image tag for a committed Dockerfile, keyed by its
+/// SHA-256 digest so edits to the Dockerfile automatically trigger a rebuild.
+String dockerfileBuildImageTag({
+  required String projectName,
+  required String platform,
+  required List<int> dockerfileBytes,
+}) {
+  final arch = platform.endsWith('-x64') ? 'amd64' : 'arm64';
+  final safeName = projectName
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9._-]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  final hash = Sha256.hex(dockerfileBytes).substring(0, 12);
+  return 'rk-linux-build-${safeName.isEmpty ? 'app' : safeName}-$arch:$hash';
+}
+
+/// Resolves (and, for `binary.linux_dockerfile`, builds/caches if absent) the
+/// Linux container image used for a native-hook build, returning its tag and
+/// image ID for receipt provenance.
+Future<({String? image, String? imageId, String? problem, String? transcript})>
+ensureLinuxBuildImage({
+  required Tools tools,
+  required String runtime,
+  required String platform,
+  required String repositoryRoot,
+  required String projectName,
+  String? envImage,
+  String? configImage,
+  String? dockerfile,
+  void Function()? onBuildImage,
+}) async {
+  final explicit = (envImage != null && envImage.isNotEmpty)
+      ? envImage
+      : (configImage != null && configImage.isNotEmpty ? configImage : null);
+  if (explicit != null) {
+    final tag = expandLinuxBuildImage(explicit, platform);
+    final inspected = await tools.run(runtime, [
+      'image',
+      'inspect',
+      '--format',
+      '{{.Id}}',
+      tag,
+    ]);
+    return (
+      image: tag,
+      imageId: inspected.ok ? inspected.stdout.trim() : null,
+      problem: null,
+      transcript: null,
+    );
+  }
+  if (dockerfile == null || dockerfile.isEmpty) {
+    return (image: null, imageId: null, problem: null, transcript: null);
+  }
+  final dockerfileFile = File('$repositoryRoot/$dockerfile');
+  if (!dockerfileFile.existsSync()) {
+    return (
+      image: null,
+      imageId: null,
+      problem: 'Linux build Dockerfile "$dockerfile" was not found',
+      transcript: null,
+    );
+  }
+  final tag = dockerfileBuildImageTag(
+    projectName: projectName,
+    platform: platform,
+    dockerfileBytes: dockerfileFile.readAsBytesSync(),
+  );
+  final existing = await tools.run(runtime, [
+    'image',
+    'inspect',
+    '--format',
+    '{{.Id}}',
+    tag,
+  ]);
+  if (existing.ok && existing.stdout.trim().isNotEmpty) {
+    return (
+      image: tag,
+      imageId: existing.stdout.trim(),
+      problem: null,
+      transcript: null,
+    );
+  }
+  onBuildImage?.call();
+  final arch = platform.endsWith('-x64') ? 'amd64' : 'arm64';
+  final built = await tools.run(runtime, [
+    'build',
+    '--platform',
+    'linux/$arch',
+    '-f',
+    dockerfileFile.path,
+    '-t',
+    tag,
+    repositoryRoot,
+  ]);
+  if (!built.ok) {
+    return (
+      image: null,
+      imageId: null,
+      problem: 'failed to build Linux image from $dockerfile: ${built.summary}',
+      transcript: built.transcript,
+    );
+  }
+  final after = await tools.run(runtime, [
+    'image',
+    'inspect',
+    '--format',
+    '{{.Id}}',
+    tag,
+  ]);
+  return (
+    image: tag,
+    imageId: after.ok ? after.stdout.trim() : null,
+    problem: null,
+    transcript: null,
+  );
 }
 
 File? dartBuildFile(String directory, String repositoryRoot, String name) {
@@ -112,6 +279,7 @@ Future<ToolResult> buildDartNative({
   required bool locked,
   String? helper,
   String? image,
+  String? pubCacheDir,
   bool separateAot = true,
   void Function()? onCompile,
 }) async {
@@ -182,14 +350,30 @@ Future<ToolResult> buildDartNative({
     ], workingDirectory: directory);
   }
   final runtime = await capabilities.containerRuntime();
-  if (!platform.startsWith('linux-') ||
-      runtime == null ||
-      image == null ||
-      image.isEmpty) {
+  if (!platform.startsWith('linux-')) {
     return _failure(
-      '$platform native hooks need a matching build environment. '
-      'Start Docker or Podman and set RK_DART_BUILD_IMAGE to a Linux image '
-      'with Dart and the dependencies required by the package hooks.',
+      '$platform native hooks must be built natively on a $platform host.',
+    );
+  }
+  if (runtime == null && (image == null || image.isEmpty)) {
+    return _failure(
+      '$platform native hooks need Docker or Podman running and a Linux build '
+      'image. Start Docker Desktop (or podman) and declare '
+      'binary.linux_dockerfile or binary.linux_build_image in release.toml '
+      '(or set RK_DART_BUILD_IMAGE).',
+    );
+  }
+  if (runtime == null) {
+    return _failure(
+      '$platform native hooks need Docker or Podman running on this host. '
+      'Start Docker Desktop (or podman) and re-run.',
+    );
+  }
+  if (image == null || image.isEmpty) {
+    return _failure(
+      '$platform native hooks need a Linux build image. Declare '
+      'binary.linux_dockerfile or binary.linux_build_image in release.toml, '
+      'or set RK_DART_BUILD_IMAGE.',
     );
   }
   final root = Directory(repositoryRoot).absolute.path;
@@ -214,6 +398,9 @@ Future<ToolResult> buildDartNative({
     }
     user = ids.map((id) => id.stdout.trim()).join(':');
   }
+  if (pubCacheDir != null) {
+    Directory(pubCacheDir).createSync(recursive: true);
+  }
   onCompile?.call();
   return tools.run(runtime, [
     'run',
@@ -226,6 +413,13 @@ Future<ToolResult> buildDartNative({
       if (runtime == 'podman') '--userns=keep-id',
       '-e',
       'HOME=/tmp',
+    ],
+    if (pubCacheDir != null) ...[
+      '-e',
+      'PUB_CACHE=/tmp/rk-pub-cache',
+      '-v',
+      '$pubCacheDir:/tmp/rk-pub-cache',
+    ] else if (user != null) ...[
       '-e',
       'PUB_CACHE=/tmp/rk-pub-cache',
     ],

@@ -275,13 +275,13 @@ void main() {
     test(
       'a cross build names the target and checks it in a container',
       () async {
+        final smokeCommand =
+            'docker run --rm --network=none --read-only --cap-drop=ALL '
+            '--security-opt=no-new-privileges --platform linux/amd64 '
+            '-v ${buildRoot.path}:/w:ro '
+            'debian:bookworm-slim /w/keybay --version';
         final tools = _TimeoutRecordingTools(
-          results: {
-            'docker run --rm --platform linux/amd64 -v ${buildRoot.path}:/w:ro '
-                'debian:bookworm-slim /w/keybay --version': ok(
-              'keybay 0.2.0\n',
-            ),
-          },
+          results: {smokeCommand: ok('keybay 0.2.0\n')},
         );
         final outcome =
             await DartCliBuilder(
@@ -387,11 +387,11 @@ void main() {
 
       final listed = await Process.run('tar', ['-tzf', file.path]);
       expect(listed.exitCode, 0, reason: listed.stderr as String);
-      expect(
-        (listed.stdout as String).split('\n').where((l) => l.isNotEmpty),
-        ['keybay', 'LICENSE', 'README.md'],
-        reason: 'entries keep the order they were given',
-      );
+      expect((listed.stdout as String).split('\n').where((l) => l.isNotEmpty), [
+        'keybay',
+        'LICENSE',
+        'README.md',
+      ], reason: 'entries keep the order they were given');
 
       final extracted = await Process.run('tar', [
         '-xzOf',

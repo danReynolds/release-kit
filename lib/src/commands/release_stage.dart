@@ -4,6 +4,7 @@ import 'dart:io';
 import '../asset_build.dart';
 import '../binary_chain.dart';
 import '../builds/capability.dart';
+import '../builds/dart_native.dart';
 import '../builds/macos_identity.dart';
 import '../engine/diagnostic.dart';
 import '../engine/git.dart';
@@ -125,6 +126,16 @@ final class StageRunner {
     void abandon() => board == null ? rows.abandon() : board.discard();
     if (check.reusable) {
       final receipt = check.receipt!;
+      for (final work in release.work) {
+        if (work != release.barrier &&
+            receipt.producers.containsKey(work.name)) {
+          output.report.step(
+            work,
+            verdict: Verdict.exact,
+            detail: 'validated in the release stage',
+          );
+        }
+      }
       rows.restore(receipt);
       board?.settle(title: '${unit.name} ${unit.version} · already staged');
       deferStageWarnings(output, release, receipt);
@@ -164,6 +175,15 @@ final class StageRunner {
 
     rows.restore(stage.receipt!);
     final completed = {...stage.receipt!.producers.keys};
+    for (final work in release.work) {
+      if (work != release.barrier && completed.contains(work.name)) {
+        output.report.step(
+          work,
+          verdict: Verdict.exact,
+          detail: 'validated in the release stage',
+        );
+      }
+    }
 
     // Producers build from the commit the stage names, read once into
     // memory when anything remains to produce; each exports it into a
@@ -211,6 +231,15 @@ final class StageRunner {
           warnings: produced.warnings,
           outputs: produced.outputs,
         );
+        final smoke = produced.evidence['smoke'];
+        final unproven = smoke is Map && smoke['status'] == 'not-executed';
+        if (!unproven) {
+          output.report.step(
+            work,
+            verdict: Verdict.exact,
+            detail: 'validated in the release stage',
+          );
+        }
         rows.restore(stage.receipt!);
         return null;
       } on Object catch (error) {
@@ -516,6 +545,11 @@ final class StageRunner {
       directory.deleteSync(recursive: true);
       rethrow;
     }
+    final hooks = projectUsesDartBuildHooks(
+      project,
+      source,
+      workspaceRoot: initialGit.root,
+    );
     return BinaryChain(
       tools: tools,
       output: output,
@@ -523,6 +557,13 @@ final class StageRunner {
       repositoryRoot: directory.path,
       capabilities: capabilities,
       compilerExecutable: compiler,
+      linuxPubCacheDir: [
+        initialGit.root,
+        '.rk',
+        'cache',
+        'linux-pub-cache',
+      ].join(Platform.pathSeparator),
+      knownNativeHooks: hooks ? true : null,
     );
   }
 
