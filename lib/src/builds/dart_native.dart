@@ -100,8 +100,46 @@ bool projectUsesDartBuildHooks(
 String expandLinuxBuildImage(String template, String platform) => template
     .replaceAll('{arch}', platform.endsWith('-x64') ? 'amd64' : 'arm64');
 
-/// Deterministic local image tag for a committed Dockerfile, keyed by its
-/// SHA-256 digest so edits to the Dockerfile automatically trigger a rebuild.
+/// Pinned, SHA-256-verified built-in Dockerfile for standard Dart native-hook
+/// builds on Linux (Ubuntu 22.04 / glibc 2.35, C/C++/CMake toolchain, stock
+/// Dart 3.13.5, and the rk-dart-build helper for `-D` compile-time defines).
+///
+/// Used automatically when a project has Dart native hooks and declares
+/// neither `binary.linux_dockerfile` nor `RK_DART_BUILD_IMAGE`.
+const defaultLinuxBuildDockerfile = r'''
+# Built-in rk Linux native-hook builder: Ubuntu 22.04 / glibc 2.35 (arm64/x64).
+FROM ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+ARG TARGETARCH
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip build-essential clang cmake pkg-config patchelf git \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
+      arm64) arch=arm64; checksum=19a731647c3ed55058ee46dde00330150e6a8729bb6121b4a31e86084c8a3e6d ;; \
+      amd64) arch=x64; checksum=ea864bc64df30a6b8bdf30b2e32550f7717d9a890de8f40293aeabb924fe232b ;; \
+      *) exit 64 ;; \
+    esac \
+ && curl -fsSL --retry 3 "https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.5/sdk/dartsdk-linux-${arch}-release.zip" -o /tmp/dart.zip \
+ && echo "$checksum  /tmp/dart.zip" | sha256sum -c - \
+ && unzip -q /tmp/dart.zip -d /opt && rm /tmp/dart.zip
+ENV PATH="/opt/dart-sdk/bin:$PATH"
+
+RUN curl -fsSL --retry 3 https://github.com/danReynolds/release-kit/releases/download/dart-build-patch-3.13.5-1/rk-dart-build-3.13.5-1-source.tar.gz -o /tmp/helper.tar.gz \
+ && echo 'e507671d5bb0ef3f34d9e31a69d01a3c19b27e65dc6d74653125b79981783d1c  /tmp/helper.tar.gz' | sha256sum -c - \
+ && mkdir /opt/rk-dart-build && tar -xzf /tmp/helper.tar.gz -C /opt/rk-dart-build --strip-components=1 \
+ && rm /tmp/helper.tar.gz \
+ && curl -fsSL --retry 3 https://raw.githubusercontent.com/danReynolds/release-kit/04f53573d611c7b89c119883d7d1e82f976643f3/tool/dart_build_patch/rebuild.sh -o /opt/rk-dart-build/rebuild.sh \
+ && echo 'a10ffa4ab9bb9b9adac5ebb9927df14a0ba56453badcef536d4b762665beca16  /opt/rk-dart-build/rebuild.sh' | sha256sum -c - \
+ && curl -fsSL --retry 3 https://raw.githubusercontent.com/danReynolds/release-kit/04f53573d611c7b89c119883d7d1e82f976643f3/tool/dart_build_patch/rk-dart-build -o /opt/rk-dart-build/rk-dart-build \
+ && echo '91cb94fa92866a1c94330501e7c44a096596ad22eec4ee6da9126148692489c3  /opt/rk-dart-build/rk-dart-build' | sha256sum -c - \
+ && chmod +x /opt/rk-dart-build/rebuild.sh /opt/rk-dart-build/rk-dart-build \
+ && /opt/rk-dart-build/rebuild.sh /opt/dart-sdk \
+ && rm -rf /opt/rk-dart-build/packages
+ENV PATH="/opt/rk-dart-build:$PATH"
+''';
+
+/// Deterministic local image tag for a committed Dockerfile (or rk's built-in
+/// default), keyed by its SHA-256 digest so edits automatically rebuild.
 String dockerfileBuildImageTag({
   required String projectName,
   required String platform,
@@ -116,10 +154,20 @@ String dockerfileBuildImageTag({
   return 'rk-linux-build-${safeName.isEmpty ? 'app' : safeName}-$arch:$hash';
 }
 
-/// Resolves (and, for `binary.linux_dockerfile`, builds/caches if absent) the
-/// Linux container image used for a native-hook build, returning its tag and
-/// image ID for receipt provenance.
-Future<({String? image, String? imageId, String? problem, String? transcript})>
+/// Resolves (and builds/caches if absent) the Linux container image used for a
+/// native-hook build:
+/// 1. Explicit [envImage] override (`RK_DART_BUILD_IMAGE`),
+/// 2. Project-declared [dockerfile] (`binary.linux_dockerfile`), or
+/// 3. rk's built-in [defaultLinuxBuildDockerfile] out of the box.
+Future<
+  ({
+    String? image,
+    String? imageId,
+    bool isDefault,
+    String? problem,
+    String? transcript,
+  })
+>
 ensureLinuxBuildImage({
   required Tools tools,
   required String runtime,
@@ -127,15 +175,11 @@ ensureLinuxBuildImage({
   required String repositoryRoot,
   required String projectName,
   String? envImage,
-  String? configImage,
   String? dockerfile,
   void Function()? onBuildImage,
 }) async {
-  final explicit = (envImage != null && envImage.isNotEmpty)
-      ? envImage
-      : (configImage != null && configImage.isNotEmpty ? configImage : null);
-  if (explicit != null) {
-    final tag = expandLinuxBuildImage(explicit, platform);
+  if (envImage != null && envImage.isNotEmpty) {
+    final tag = expandLinuxBuildImage(envImage, platform);
     final inspected = await tools.run(runtime, [
       'image',
       'inspect',
@@ -146,26 +190,32 @@ ensureLinuxBuildImage({
     return (
       image: tag,
       imageId: inspected.ok ? inspected.stdout.trim() : null,
+      isDefault: false,
       problem: null,
       transcript: null,
     );
   }
-  if (dockerfile == null || dockerfile.isEmpty) {
-    return (image: null, imageId: null, problem: null, transcript: null);
-  }
-  final dockerfileFile = File('$repositoryRoot/$dockerfile');
-  if (!dockerfileFile.existsSync()) {
-    return (
-      image: null,
-      imageId: null,
-      problem: 'Linux build Dockerfile "$dockerfile" was not found',
-      transcript: null,
-    );
+  final isDefault = dockerfile == null || dockerfile.isEmpty;
+  final List<int> dockerfileBytes;
+  if (isDefault) {
+    dockerfileBytes = utf8.encode(defaultLinuxBuildDockerfile);
+  } else {
+    final dockerfileFile = File('$repositoryRoot/$dockerfile');
+    if (!dockerfileFile.existsSync()) {
+      return (
+        image: null,
+        imageId: null,
+        isDefault: false,
+        problem: 'Linux build Dockerfile "$dockerfile" was not found',
+        transcript: null,
+      );
+    }
+    dockerfileBytes = dockerfileFile.readAsBytesSync();
   }
   final tag = dockerfileBuildImageTag(
-    projectName: projectName,
+    projectName: isDefault ? 'default' : projectName,
     platform: platform,
-    dockerfileBytes: dockerfileFile.readAsBytesSync(),
+    dockerfileBytes: dockerfileBytes,
   );
   final existing = await tools.run(runtime, [
     'image',
@@ -178,27 +228,52 @@ ensureLinuxBuildImage({
     return (
       image: tag,
       imageId: existing.stdout.trim(),
+      isDefault: isDefault,
       problem: null,
       transcript: null,
     );
   }
   onBuildImage?.call();
   final arch = platform.endsWith('-x64') ? 'amd64' : 'arm64';
-  final built = await tools.run(runtime, [
-    'build',
-    '--platform',
-    'linux/$arch',
-    '-f',
-    dockerfileFile.path,
-    '-t',
-    tag,
-    repositoryRoot,
-  ]);
+  final ToolResult built;
+  if (isDefault) {
+    final scratch = Directory.systemTemp.createTempSync('rk-default-linux-');
+    try {
+      final file = File('${scratch.path}/Dockerfile')
+        ..writeAsBytesSync(dockerfileBytes);
+      built = await tools.run(runtime, [
+        'build',
+        '--platform',
+        'linux/$arch',
+        '-f',
+        file.path,
+        '-t',
+        tag,
+        scratch.path,
+      ]);
+    } finally {
+      if (scratch.existsSync()) scratch.deleteSync(recursive: true);
+    }
+  } else {
+    built = await tools.run(runtime, [
+      'build',
+      '--platform',
+      'linux/$arch',
+      '-f',
+      '$repositoryRoot/$dockerfile',
+      '-t',
+      tag,
+      repositoryRoot,
+    ]);
+  }
   if (!built.ok) {
     return (
       image: null,
       imageId: null,
-      problem: 'failed to build Linux image from $dockerfile: ${built.summary}',
+      isDefault: isDefault,
+      problem: isDefault
+          ? 'failed to build rk\'s default Linux build image: ${built.summary}'
+          : 'failed to build Linux image from $dockerfile: ${built.summary}',
       transcript: built.transcript,
     );
   }
@@ -212,6 +287,7 @@ ensureLinuxBuildImage({
   return (
     image: tag,
     imageId: after.ok ? after.stdout.trim() : null,
+    isDefault: isDefault,
     problem: null,
     transcript: null,
   );
@@ -355,25 +431,18 @@ Future<ToolResult> buildDartNative({
       '$platform native hooks must be built natively on a $platform host.',
     );
   }
-  if (runtime == null && (image == null || image.isEmpty)) {
-    return _failure(
-      '$platform native hooks need Docker or Podman running and a Linux build '
-      'image. Start Docker Desktop (or podman) and declare '
-      'binary.linux_dockerfile or binary.linux_build_image in release.toml '
-      '(or set RK_DART_BUILD_IMAGE).',
-    );
-  }
   if (runtime == null) {
     return _failure(
       '$platform native hooks need Docker or Podman running on this host. '
-      'Start Docker Desktop (or podman) and re-run.',
+      'Start Docker Desktop (or podman) and re-run. For custom Linux system '
+      'libraries, declare binary.linux_dockerfile in release.toml or set '
+      'RK_DART_BUILD_IMAGE.',
     );
   }
   if (image == null || image.isEmpty) {
     return _failure(
       '$platform native hooks need a Linux build image. Declare '
-      'binary.linux_dockerfile or binary.linux_build_image in release.toml, '
-      'or set RK_DART_BUILD_IMAGE.',
+      'binary.linux_dockerfile in release.toml or set RK_DART_BUILD_IMAGE.',
     );
   }
   final root = Directory(repositoryRoot).absolute.path;

@@ -74,7 +74,6 @@ class ProjectConfig {
     required this.publish,
     required this.binaryPlatforms,
     this.dartDefinesFromPubspec = const [],
-    this.linuxBuildImage,
     this.linuxDockerfile,
     this.build = const [],
     this.assets = const [],
@@ -92,14 +91,9 @@ class ProjectConfig {
   /// Native manifest fields to project into Dart compile-time environment.
   final List<String> dartDefinesFromPubspec;
 
-  /// Container image used to build Linux native-hook binaries (may contain
-  /// `{arch}`, expanded to `amd64` or `arm64`). Overridden by
-  /// `RK_DART_BUILD_IMAGE` when set in the environment.
-  final String? linuxBuildImage;
-
-  /// Repository-relative Dockerfile used to build & cache a content-hashed
-  /// Linux native-hook build image automatically. Overridden by
-  /// `RK_DART_BUILD_IMAGE` when set in the environment.
+  /// Optional repository-relative Dockerfile for Linux native-hook builds that
+  /// require extra OS libraries beyond rk's built-in Linux Dart+C image.
+  /// Overridden by `RK_DART_BUILD_IMAGE` when set in the environment.
   final String? linuxDockerfile;
 
   /// The project's own command that builds its release assets: the program
@@ -192,12 +186,6 @@ final _projectSettings = [
     sameAs: _itself,
   ),
   const _Setting(
-    'binary.linux_build_image',
-    _Shape.text,
-    'binary.linux_build_image = "my-app-release:{arch}"',
-    check: _linuxBuildImage,
-  ),
-  const _Setting(
     'binary.linux_dockerfile',
     _Shape.text,
     'binary.linux_dockerfile = "tool/linux_release.Dockerfile"',
@@ -252,7 +240,6 @@ const _rowSettings = {
   'path',
   'binary.platforms',
   'binary.defines_from_pubspec',
-  'binary.linux_build_image',
   'binary.linux_dockerfile',
   'assets.build',
   'assets.files',
@@ -469,7 +456,6 @@ class _Reader {
   ) {
     List<String> texts(String key) =>
         List.unmodifiable(table[key] as List<String>? ?? const <String>[]);
-    final linuxBuildImage = table['binary.linux_build_image'] as String?;
     final rawDockerfile = table['binary.linux_dockerfile'] as String?;
     final linuxDockerfile = rawDockerfile == null
         ? null
@@ -479,7 +465,6 @@ class _Reader {
       publish: Set.unmodifiable(publish),
       binaryPlatforms: texts('binary.platforms'),
       dartDefinesFromPubspec: texts('binary.defines_from_pubspec'),
-      linuxBuildImage: linuxBuildImage,
       linuxDockerfile: linuxDockerfile,
       build: texts('assets.build'),
       assets: texts('assets.files'),
@@ -495,25 +480,13 @@ class _Reader {
       );
       return null;
     }
-    if ((linuxBuildImage != null || linuxDockerfile != null) &&
-        !project.wantsBinaries) {
-      final key = linuxDockerfile != null
-          ? 'binary.linux_dockerfile'
-          : 'binary.linux_build_image';
-      _rule(
-        table.locationOf(key),
-        'a project of "$unit" declares $key without binary.platforms',
-        'add Linux targets to binary.platforms, or remove $key',
-      );
-      return null;
-    }
-    if (linuxBuildImage != null && linuxDockerfile != null) {
+    if (linuxDockerfile != null && !project.wantsBinaries) {
       _rule(
         table.locationOf('binary.linux_dockerfile'),
-        'a project of "$unit" declares both binary.linux_build_image and '
+        'a project of "$unit" declares binary.linux_dockerfile without '
+            'binary.platforms',
+        'add Linux targets to binary.platforms, or remove '
             'binary.linux_dockerfile',
-        'use binary.linux_dockerfile to let rk build and cache the image '
-            'from source, or binary.linux_build_image to name a prebuilt image',
       );
       return null;
     }
@@ -785,17 +758,6 @@ String? _staysInside(String path) => path.startsWith('/') || path.contains('..')
     ? '"$path" leaves the repository; paths are relative to its root and '
           'stay inside it'
     : null;
-
-String? _linuxBuildImage(String image) {
-  if (image.isEmpty || RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(image)) {
-    return '"$image" is not a valid container image reference';
-  }
-  if (image.replaceAll('{arch}', '').contains(RegExp(r'[{}]'))) {
-    return '"$image" uses a placeholder rk does not have; {arch} '
-        '(amd64 or arm64) is the only one';
-  }
-  return null;
-}
 
 String? _dottedField(String field) =>
     RegExp(

@@ -219,6 +219,7 @@ class DartCliBuilder {
           : compilerExecutable;
       String? image;
       String? imageId;
+      var usedDefaultImage = false;
       if (platform != capabilities.hostPlatform &&
           platform.startsWith('linux-')) {
         final runtime = await capabilities.containerRuntime();
@@ -229,8 +230,8 @@ class DartCliBuilder {
             platform: platform,
             repositoryRoot: repositoryRoot,
             projectName: projectName ?? _fileNameOf(output),
-            envImage: Platform.environment['RK_DART_BUILD_IMAGE'],
-            configImage: nativeBuildImage,
+            envImage:
+                nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'],
             dockerfile: nativeBuildDockerfile,
             onBuildImage: () => onProgress?.call(DartBuildEvent.preparingImage),
           );
@@ -242,10 +243,11 @@ class DartCliBuilder {
           }
           image = resolved.image;
           imageId = resolved.imageId;
+          usedDefaultImage = resolved.isDefault;
         }
       } else {
         final configured =
-            Platform.environment['RK_DART_BUILD_IMAGE'] ?? nativeBuildImage;
+            nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'];
         if (configured != null && configured.isNotEmpty) {
           image = expandLinuxBuildImage(configured, platform);
         }
@@ -272,8 +274,13 @@ class DartCliBuilder {
         );
       }
       if (!result.ok) {
+        final hint = usedDefaultImage
+            ? '\nIf your native hooks need extra Linux system libraries, '
+                  'declare binary.linux_dockerfile in release.toml (or set '
+                  'RK_DART_BUILD_IMAGE).'
+            : '';
         return BuildOutcome.failed(
-          result.summary,
+          '${result.summary}$hint',
           transcript: result.transcript,
         );
       }

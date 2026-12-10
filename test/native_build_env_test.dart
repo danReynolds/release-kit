@@ -30,7 +30,7 @@ const _tagObject = '3333333333333333333333333333333333333333';
 
 void main() {
   group('release.toml Linux build environment settings', () {
-    test('parses binary.linux_build_image and includes it in stagePlanFor', () {
+    test('parses binary.linux_dockerfile and includes it in stagePlanFor', () {
       final tree = MemorySourceTree({
         'release.toml': '''
 schema = 3
@@ -39,7 +39,7 @@ schema = 3
 path = "packages/cli"
 publish = ["git-tag", "github-release"]
 binary.platforms = ["macos-arm64", "linux-x64"]
-binary.linux_build_image = "keybay-release:{arch}"
+binary.linux_dockerfile = "tool/linux_release.Dockerfile"
 ''',
         'packages/cli/pubspec.yaml': '''
 name: cli
@@ -50,6 +50,7 @@ environment:
 executables:
   cli: cli
 ''',
+        'tool/linux_release.Dockerfile': 'FROM ubuntu:22.04\n',
       });
       final problems = Diagnostics();
       final config = ReleaseConfig.parse(
@@ -61,44 +62,30 @@ executables:
       final resolution = Resolution.resolve(config, tree, problems)!;
       expect(problems.found, isEmpty);
       final project = resolution.units.single.projects.single;
-      expect(project.linuxBuildImage, 'keybay-release:{arch}');
-      expect(project.linuxDockerfile, isNull);
+      expect(project.linuxDockerfile, 'tool/linux_release.Dockerfile');
 
       final plan = stagePlanFor(resolution.units.single, 'owner/repo');
       final projectPlan = (plan['projects'] as List).single as Map;
-      expect(projectPlan['linux_build_image'], 'keybay-release:{arch}');
-      expect(projectPlan.containsKey('linux_dockerfile'), isFalse);
+      expect(projectPlan['linux_dockerfile'], 'tool/linux_release.Dockerfile');
     });
 
-    test('validates binary.linux_dockerfile exists and rejects conflicts', () {
-      Diagnostics parse(String toml) {
-        final problems = Diagnostics();
-        ReleaseConfig.parse(toml, 'release.toml', problems);
-        return problems;
-      }
-
-      // Mutually exclusive.
-      final both = parse('''
+    test('validates binary.linux_dockerfile requires platforms and exists', () {
+      final withoutPlatforms = Diagnostics();
+      ReleaseConfig.parse(
+        '''
 schema = 3
 
 [release.cli]
 path = "packages/cli"
-binary.platforms = ["linux-x64"]
-binary.linux_build_image = "img:{arch}"
 binary.linux_dockerfile = "tool/linux.Dockerfile"
-''');
-      expect(both.found.map((d) => d.code), contains('RK-CONF-009'));
-
-      // Invalid placeholder.
-      final badPlaceholder = parse('''
-schema = 3
-
-[release.cli]
-path = "packages/cli"
-binary.platforms = ["linux-x64"]
-binary.linux_build_image = "img:{platform}"
-''');
-      expect(badPlaceholder.found, isNotEmpty);
+''',
+        'release.toml',
+        withoutPlatforms,
+      );
+      expect(
+        withoutPlatforms.found.map((d) => d.code),
+        contains('RK-CONF-009'),
+      );
 
       // Missing Dockerfile in committed source tree.
       final tree = MemorySourceTree({
@@ -132,6 +119,65 @@ executables:
   });
 
   group('ensureLinuxBuildImage', () {
+    test(
+      'builds and caches rk built-in default image with zero config',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('rk-default-img-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final expectedTag = dockerfileBuildImageTag(
+          projectName: 'default',
+          platform: 'linux-x64',
+          dockerfileBytes: utf8.encode(defaultLinuxBuildDockerfile),
+        );
+        expect(expectedTag, startsWith('rk-linux-build-default-amd64:'));
+
+        var inspectCount = 0;
+        var built = false;
+        final tools = _CallbackTools((exe, args) async {
+          if (exe == 'docker' && args.first == 'image') {
+            inspectCount++;
+            if (inspectCount == 1) {
+              return ToolResult(
+                exitCode: 1,
+                stdout: '',
+                stderr: 'No such image',
+              );
+            }
+            return ToolResult(
+              exitCode: 0,
+              stdout: 'sha256:default123\n',
+              stderr: '',
+            );
+          }
+          if (exe == 'docker' && args.first == 'build') {
+            built = true;
+            expect(
+              args,
+              containsAll(['--platform', 'linux/amd64', '-t', expectedTag]),
+            );
+            return ToolResult(exitCode: 0, stdout: '', stderr: '');
+          }
+          return ToolResult(exitCode: 0, stdout: '', stderr: '');
+        });
+
+        var notified = false;
+        final resolved = await ensureLinuxBuildImage(
+          tools: tools,
+          runtime: 'docker',
+          platform: 'linux-x64',
+          repositoryRoot: dir.path,
+          projectName: 'my_cli',
+          onBuildImage: () => notified = true,
+        );
+        expect(resolved.problem, isNull);
+        expect(resolved.isDefault, isTrue);
+        expect(resolved.image, expectedTag);
+        expect(resolved.imageId, 'sha256:default123');
+        expect(built, isTrue);
+        expect(notified, isTrue);
+      },
+    );
+
     test('builds and caches content-hashed image from Dockerfile', () async {
       final dir = Directory.systemTemp.createTempSync('rk-dockerfile-');
       addTearDown(() => dir.deleteSync(recursive: true));
@@ -325,25 +371,11 @@ executables:
     );
 
     test(
-      'fails fast when Docker is running but no Linux image is set',
-      () async {
-        final run = await runPreflight(containerRuntime: 'docker');
-        expect(run.code, ExitCodes.refused);
-        expect(run.text, contains('linux-x64, linux-arm64'));
-        expect(run.text, contains('binary.linux_dockerfile'));
-        expect(
-          run.calls.where((c) => c.contains('dart') || c.contains('codesign')),
-          isEmpty,
-        );
-      },
-    );
-
-    test(
-      'fails fast when declared prebuilt image is missing locally',
+      'fails fast when explicit RK_DART_BUILD_IMAGE is missing locally',
       () async {
         final run = await runPreflight(
           containerRuntime: 'docker',
-          extraConfig: 'binary.linux_build_image = "keybay-release:{arch}"',
+          env: const {'RK_DART_BUILD_IMAGE': 'keybay-release:{arch}'},
           imagePresent: false,
         );
         expect(run.code, ExitCodes.refused);

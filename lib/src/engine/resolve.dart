@@ -557,7 +557,6 @@ class ResolvedProject {
   Version get version => pubspec.version!;
   Set<PublishTarget> get publish => config.publish;
   List<String> get binaryPlatforms => config.binaryPlatforms;
-  String? get linuxBuildImage => config.linuxBuildImage;
   String? get linuxDockerfile => config.linuxDockerfile;
 
   /// The command that builds this project's release assets; empty when the

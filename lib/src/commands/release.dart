@@ -1018,23 +1018,6 @@ class ReleaseCommand {
             platform.startsWith('linux-') &&
             platform != capabilities.hostPlatform) {
           final runtime = await capabilities.containerRuntime();
-          final explicitImage = (envImage != null && envImage.isNotEmpty)
-              ? envImage
-              : project.linuxBuildImage;
-          final hasImageConfig =
-              explicitImage != null || project.linuxDockerfile != null;
-          if (runtime == null && !hasImageConfig) {
-            byReason
-                .putIfAbsent(
-                  'native hooks need Docker or Podman running and a Linux '
-                  'build image — start Docker Desktop (or podman) and declare '
-                  'binary.linux_dockerfile or binary.linux_build_image in '
-                  'release.toml (or set RK_DART_BUILD_IMAGE)',
-                  () => [],
-                )
-                .add(platform);
-            continue;
-          }
           if (runtime == null) {
             byReason
                 .putIfAbsent(
@@ -1045,19 +1028,8 @@ class ReleaseCommand {
                 .add(platform);
             continue;
           }
-          if (!hasImageConfig) {
-            byReason
-                .putIfAbsent(
-                  'native hooks need a Linux build image — declare '
-                  'binary.linux_dockerfile or binary.linux_build_image in '
-                  'release.toml (or set RK_DART_BUILD_IMAGE)',
-                  () => [],
-                )
-                .add(platform);
-            continue;
-          }
-          if (explicitImage != null) {
-            final tag = expandLinuxBuildImage(explicitImage, platform);
+          if (envImage != null && envImage.isNotEmpty) {
+            final tag = expandLinuxBuildImage(envImage, platform);
             final present = await tools.run(runtime, [
               'image',
               'inspect',
@@ -1068,9 +1040,10 @@ class ReleaseCommand {
             if (!present.ok) {
               byReason
                   .putIfAbsent(
-                    'Linux build image "$tag" is not built locally — build or '
-                    'pull it, or switch to binary.linux_dockerfile in '
-                    'release.toml',
+                    'RK_DART_BUILD_IMAGE "$tag" is not built locally — build '
+                    'or pull it, unset RK_DART_BUILD_IMAGE to use rk\'s '
+                    'built-in Linux image, or declare binary.linux_dockerfile '
+                    'in release.toml',
                     () => [],
                   )
                   .add(platform);

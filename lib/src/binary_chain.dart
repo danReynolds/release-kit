@@ -83,7 +83,6 @@ class BinaryChain {
           tools: tools,
           capabilities: capabilities,
           compilerExecutable: compilerExecutable,
-          nativeBuildImage: project.linuxBuildImage,
           nativeBuildDockerfile: project.linuxDockerfile,
           projectName: project.name,
           linuxPubCacheDir: linuxPubCacheDir,
