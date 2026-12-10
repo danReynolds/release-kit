@@ -124,7 +124,7 @@ class DartCliBuilder {
         );
       }
       try {
-        final assembled = await _assembleBundle(artifact, root);
+        final assembled = await _assembleBundle(platform, artifact, root);
         if (assembled != null) return assembled;
       } on FileSystemException catch (error) {
         return BuildOutcome.failed(
@@ -265,7 +265,24 @@ class DartCliBuilder {
             transcript: named.transcript,
           );
         }
-        final assembled = await _assembleBundle(artifact, root);
+        // Normalize hook-built dylib install names to @rpath/ so Homebrew's
+        // preserve_rpath never rewrites and ad-hoc re-signs them (which would
+        // invalidate the runtime's library-constraint cdhash pins).
+        for (final name in libraries) {
+          if (!name.endsWith('.dylib')) continue;
+          final libNamed = await tools.run('/usr/bin/install_name_tool', [
+            '-id',
+            '@rpath/$name',
+            '$root/lib/${artifact.command}/lib/$name',
+          ]);
+          if (!libNamed.ok) {
+            return BuildOutcome.failed(
+              libNamed.summary,
+              transcript: libNamed.transcript,
+            );
+          }
+        }
+        final assembled = await _assembleBundle(platform, artifact, root);
         if (assembled != null) return assembled;
       } else {
         File(
@@ -294,6 +311,7 @@ class DartCliBuilder {
   }
 
   Future<BuildOutcome?> _assembleBundle(
+    String platform,
     BinaryArtifact artifact,
     String root,
   ) async {
@@ -340,8 +358,14 @@ class DartCliBuilder {
           modulePath: artifact.module,
         ),
       );
-      // Xcode's clang shim finds the SDK itself.
+      // Xcode's clang shim finds the SDK itself. Pin architecture and a
+      // minimum macOS deployment target no newer than dartaotruntime so the
+      // launcher runs on older macOS releases regardless of build host OS.
+      final arch = platform == 'macos-x64' ? 'x86_64' : 'arm64';
       final launcher = await tools.run('/usr/bin/clang', [
+        '-arch',
+        arch,
+        '-mmacosx-version-min=12.0',
         '-O2',
         '-Wall',
         '-Werror',

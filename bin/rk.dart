@@ -711,6 +711,7 @@ Future<int> _release(
   // A container runtime is asked for only when a smoke test needs one.
   final capabilities = HostCapabilities.detect();
   final stages = Stages(source.root);
+  final cancellation = ToolCancellation();
   StagesLock? stageLock;
   try {
     try {
@@ -725,7 +726,10 @@ Future<int> _release(
     final tree = source.tree;
     final git = source.git;
     final targets = TargetCatalog.builtIn(pubEndpoint: pubEndpoint);
-    const targetTools = SystemTools(timeout: Duration(minutes: 2));
+    final targetTools = SystemTools(
+      timeout: const Duration(minutes: 2),
+      cancellation: cancellation,
+    );
     return await ReleaseCommand(
       resolution: resolution,
       tree: tree,
@@ -751,6 +755,7 @@ Future<int> _release(
       stageFor: (unit) => stages.of(unit, git, tree),
     ).run(only: unit);
   } finally {
+    cancellation.cancel();
     stageLock?.close();
     registry.close();
   }

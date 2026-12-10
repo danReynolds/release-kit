@@ -81,8 +81,10 @@ final class HomebrewTargetModule extends TargetModule {
     final current = await _publishedFormula(context, unit, project: project);
     if (!current.inspection.isExact) {
       if (current.inspection.isAbsent ||
-          publicFormula.evidence['public formula'] == 'absent') {
-        // The GitHub release is not public yet. Ordinary staging will render
+          (publicFormula.evidence['public formula'] == 'absent' &&
+              current.inspection.verdict != Verdict.conflict)) {
+        // The GitHub release is not public yet (or this is a first formula
+        // check without a conflicting release). Ordinary staging will render
         // the formula from the exact archives it is about to publish.
         return publicFormula;
       }
@@ -249,21 +251,25 @@ final class HomebrewTargetModule extends TargetModule {
         problem: 'a temporary checkout could not be created: $error',
       );
     }
-    final outcome =
-        await HomebrewTap(
-          tools: context.tools,
-          tap: unit.tapFor(repository),
-          checkout: '${scratch.path}/tap',
-        ).update(
-          formulaPath: 'Formula/${ReleaseAssets.formulaName(executable)}',
-          contents: utf8.decode(formula),
-          message: '$executable ${project.version}',
-          authority: authority,
-        );
+    final TapOutcome outcome;
     try {
-      scratch.deleteSync(recursive: true);
-    } on FileSystemException {
-      // Public truth, not scratch cleanup, decides the target.
+      outcome =
+          await HomebrewTap(
+            tools: context.tools,
+            tap: unit.tapFor(repository),
+            checkout: '${scratch.path}/tap',
+          ).update(
+            formulaPath: 'Formula/${ReleaseAssets.formulaName(executable)}',
+            contents: utf8.decode(formula),
+            message: '$executable ${project.version}',
+            authority: authority,
+          );
+    } finally {
+      try {
+        scratch.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Public truth, not scratch cleanup, decides the target.
+      }
     }
     return TargetActOutcome(
       ok: outcome.ok,

@@ -349,13 +349,17 @@ class GitTag {
     return _RemoteTag.parse(
       [
         for (final line in result.stdout.split('\n'))
-          if (line.trim().endsWith(directRef) ||
-              line.trim().endsWith(peeledRef))
+          if (_refColumn(line) == directRef || _refColumn(line) == peeledRef)
             line,
       ].join('\n'),
       directRef: directRef,
       peeledRef: peeledRef,
     );
+  }
+
+  static String? _refColumn(String line) {
+    final fields = line.trim().split(RegExp(r'\s+'));
+    return fields.length == 2 ? fields[1] : null;
   }
 
   /// Creates the annotated tag [tag] on [commit], never on whatever HEAD is

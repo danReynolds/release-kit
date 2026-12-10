@@ -399,14 +399,26 @@ class GitState {
       value != null &&
       const {'', 'true', 'yes', 'on', '1'}.contains(value.toLowerCase());
 
-  /// `owner/name` from either remote form, or null when it is neither.
+  /// `owner/name` from a GitHub remote URL (or local test bare mirror path),
+  /// or null when it is neither.
   static String? _originSlug(String url) {
-    if (url.isEmpty) return null;
-    final match = RegExp(
-      r'github\.com[:/]([^/]+)/(.+?)(?:\.git)?$',
-    ).firstMatch(url.trim());
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return null;
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final match = hasScheme
+        ? RegExp(
+            r'^(?:https?|ssh)://(?:[^/@\s]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?$',
+          ).firstMatch(trimmed)
+        : RegExp(
+            r'(?:^|[@/])github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?$',
+          ).firstMatch(trimmed);
     if (match == null) return null;
-    return '${match.group(1)}/${match.group(2)}';
+    final owner = match.group(1)!;
+    final repo = match.group(2)!;
+    if (owner == '.' || owner == '..' || repo == '.' || repo == '..') {
+      return null;
+    }
+    return '$owner/$repo';
   }
 
   static String _toolFailure(ToolResult result, {required String fallback}) {

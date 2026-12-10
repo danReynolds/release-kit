@@ -300,15 +300,19 @@ final class MacIdentity {
 
     for (final tag in history.tags!) {
       final scratch = Directory.systemTemp.createTempSync('rk-identity-');
-      final reading = await published.read(
-        tag: tag,
-        executable: project.executable!,
-        into: '${scratch.path}/published-identity',
-      );
+      final IdentityReading reading;
       try {
-        scratch.deleteSync(recursive: true);
-      } on FileSystemException {
-        // The published identity answer does not depend on scratch cleanup.
+        reading = await published.read(
+          tag: tag,
+          executable: project.executable!,
+          into: '${scratch.path}/published-identity',
+        );
+      } finally {
+        try {
+          scratch.deleteSync(recursive: true);
+        } on FileSystemException {
+          // The published identity answer does not depend on scratch cleanup.
+        }
       }
       switch (reading.answer) {
         case IdentityAnswer.found:

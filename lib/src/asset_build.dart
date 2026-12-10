@@ -198,9 +198,7 @@ final class AssetBuild {
       }
       final missing = [
         for (final declared in project.assets)
-          if (FileSystemEntity.typeSync('${out.path}/$declared') !=
-              FileSystemEntityType.file)
-            declared,
+          if (!_isPlainFileInside(out.path, declared)) declared,
       ];
       if (missing.isNotEmpty) {
         final written = [
@@ -234,16 +232,33 @@ final class AssetBuild {
         return const Produced.failed();
       }
       for (final declared in project.assets) {
-        final staged = File(
-          stage.pathOf(ReleaseAssets.assetPath(project, declared)),
+        stage.copy(
+          ReleaseAssets.assetPath(project, declared),
+          File('${out.path}/$declared'),
         );
-        staged.parent.createSync(recursive: true);
-        File('${out.path}/$declared').copySync(staged.path);
       }
       return Produced(evidence: {'command': project.build, 'cache': ?cache});
     } finally {
       out.deleteSync(recursive: true);
     }
+  }
+
+  /// Whether [relative] resolves to a regular file strictly inside [root] with
+  /// no symlinks along the path or at the leaf.
+  static bool _isPlainFileInside(String root, String relative) {
+    final segments = relative.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty) return false;
+    var current = root;
+    for (var i = 0; i < segments.length; i++) {
+      current = '$current/${segments[i]}';
+      final type = FileSystemEntity.typeSync(current, followLinks: false);
+      if (i < segments.length - 1) {
+        if (type != FileSystemEntityType.directory) return false;
+      } else {
+        if (type != FileSystemEntityType.file) return false;
+      }
+    }
+    return true;
   }
 
   /// [line] as a failure's remedy shows it: terminal escapes gone, spacing

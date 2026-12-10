@@ -522,8 +522,9 @@ class HomebrewTap {
       // Only an actual rejection is the compare-and-swap failing; an auth
       // failure or an unreachable remote wearing "the tap moved" prose
       // would send the operator hunting for a concurrent writer that does
-      // not exist.
-      final said = pushed.summary.toLowerCase();
+      // not exist. Match full stderr/stdout because `pushed.summary` picks
+      // only the first `error:` line and drops Git's `! [rejected]` line.
+      final said = '${pushed.stderr}\n${pushed.stdout}'.toLowerCase();
       final rejected =
           said.contains('non-fast-forward') ||
           said.contains('fetch first') ||

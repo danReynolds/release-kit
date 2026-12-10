@@ -123,7 +123,6 @@ final class StageRunner {
     // Stopped before any work: the board this unit owns goes, and on a
     // board units share its rows say they were not attempted.
     void abandon() => board == null ? rows.abandon() : board.discard();
-    final warnings = <({Diagnostic warning, String target})>[];
     if (check.reusable) {
       final receipt = check.receipt!;
       rows.restore(receipt);
@@ -146,6 +145,7 @@ final class StageRunner {
         stage.begin();
       } on Object catch (error) {
         abandon();
+        output.report.acted = true;
         output.problem(
           Diagnostic(
             code: 'RK-STAGE-001',
@@ -155,6 +155,7 @@ final class StageRunner {
                 'rk stage ${unit.name}',
             evidence: '$error',
           ),
+          unit: unit.name,
         );
         output.halt(Stop.refused);
         return false;
@@ -175,6 +176,7 @@ final class StageRunner {
         source = await stage.captureSource();
       } on Object catch (error) {
         abandon();
+        output.report.acted = true;
         output.problem(
           Diagnostic(
             code: 'RK-STAGE-003',
@@ -184,6 +186,7 @@ final class StageRunner {
                 'rk stage ${unit.name}',
             evidence: '$error',
           ),
+          unit: unit.name,
         );
         output.halt(Stop.refused);
         return false;
@@ -222,6 +225,7 @@ final class StageRunner {
     Future<Stop?> runTargetStage(Work work) async {
       final target = release.preparing(work)!;
       try {
+        output.report.acted = true;
         final produced = await targets
             .moduleFor(target.target)
             .prepare(
@@ -237,10 +241,6 @@ final class StageRunner {
               ),
               work,
             );
-        warnings.addAll([
-          for (final warning in produced.warnings)
-            (warning: warning, target: target.id),
-        ]);
         return settle(work, produced);
       } on Object catch (error) {
         _discardUnrecorded(stage, work.outputs);
@@ -388,11 +388,8 @@ final class StageRunner {
     );
     rows.restore(stage.receipt!);
     board?.settle(title: '${unit.name} ${unit.version} · staged');
-    for (final (:warning, :target) in warnings) {
-      output.deferWarning(warning, unit: unit.name, target: target);
-    }
-    // And what the work an interrupted run recorded found: it is not done
-    // again, and its warnings are said with this run's, each once.
+    // Every stage warning — produced in this run or restored from an
+    // interrupted run — is persisted in the receipt and emitted once here.
     deferStageWarnings(output, release, stage.receipt!);
     return true;
   }

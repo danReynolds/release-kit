@@ -208,6 +208,14 @@ class BinaryChain {
         record['cdhashes'] = hashes;
       }
       if (pins.isNotEmpty) record['pinned_library_cdhashes'] = pins;
+      final verified = await signer.verifies(stage.pathOf(name));
+      if (!verified.ok) {
+        return fail(
+          'RK-SIGN-002',
+          'the signature on ${file.path} failed verification',
+          transcript: verified.transcript,
+        );
+      }
       signatures[file.path] = record;
     }
 

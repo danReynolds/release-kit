@@ -838,7 +838,7 @@ class GithubRelease {
     try {
       result = await tools.run('gh', [
         'api',
-        'repos/$repository/releases/tags/$tag',
+        'repos/$repository/releases/tags/${Uri.encodeComponent(tag)}',
       ], workingDirectory: workingDirectory);
     } on Object catch (error) {
       return _Unreadable('GitHub could not be read: $error');
@@ -868,7 +868,7 @@ class GithubRelease {
       if (decoded['tag_name'] is! String ||
           decoded['draft'] is! bool ||
           decoded['prerelease'] is! bool ||
-          decoded['id'] == null) {
+          decoded['id'] is! int) {
         return const _Unreadable(
           'GitHub answered without a readable release identity',
         );
