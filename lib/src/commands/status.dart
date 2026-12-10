@@ -337,6 +337,11 @@ class StatusCommand {
           evidence: {
             'released source': releasedSource.releasedCommit,
             'current source': releasedSource.currentCommit,
+            if (releasedSource.changedPaths.isNotEmpty)
+              'changed files': releasedSource.changedPaths.length <= 5
+                  ? releasedSource.changedPaths.join(', ')
+                  : '${releasedSource.changedPaths.take(5).join(', ')} '
+                        '…and ${releasedSource.changedPaths.length - 5} more',
           },
         ),
       for (final target in targets)
@@ -389,7 +394,12 @@ class StatusCommand {
     );
   }
 
-  ({TargetObservation target, String releasedCommit, String currentCommit})?
+  ({
+    TargetObservation target,
+    String releasedCommit,
+    String currentCommit,
+    List<String> changedPaths,
+  })?
   _releasedSourceMismatch(Iterable<TargetObservation> targets) {
     final tag = targets
         .where(
@@ -406,6 +416,7 @@ class StatusCommand {
       target: tag,
       releasedCommit: mismatch.releasedCommit,
       currentCommit: mismatch.currentCommit,
+      changedPaths: mismatch.changedPaths,
     );
   }
 

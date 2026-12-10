@@ -175,17 +175,27 @@ class GitTag {
     }
 
     if (!sourceMatches) {
+      final changedPaths = sourcePaths.isEmpty
+          ? const <String>[]
+          : await _changedPathsSince(
+              remote.peeled!,
+              expectedSource,
+              sourcePaths,
+            );
       return Inspection.conflict(
         'this version was released from a different source commit',
         sourceMismatch: SourceBindingMismatch(
           releasedCommit: remote.peeled!,
           currentCommit: expectedSource,
+          changedPaths: changedPaths,
         ),
         evidence: {
           'tag object': remote.direct!,
           'released source commit': remote.peeled!,
           'current source commit': expectedSource,
           'manifest sha256': digest,
+          if (changedPaths.isNotEmpty)
+            'changed files': _summarizePaths(changedPaths),
         },
       );
     }
@@ -234,6 +244,39 @@ class GitTag {
       _ => (unchanged: null, why: diff.summary),
     };
   }
+
+  /// Tracked paths under [paths] that differ between [released] and [current].
+  ///
+  /// Best-effort context for explaining a source mismatch: if Git cannot list
+  /// the paths, returns empty rather than replacing the conflict verdict.
+  Future<List<String>> _changedPathsSince(
+    String released,
+    String current,
+    List<String> paths,
+  ) async {
+    if (paths.isEmpty || !_isObjectId(released)) return const [];
+    final diff = await tools.run('git', [
+      '--literal-pathspecs',
+      'diff-tree',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      '-z',
+      '$released^{commit}',
+      current,
+      '--',
+      ...paths,
+    ], workingDirectory: root);
+    if (!diff.ok || diff.stdout.isEmpty) return const [];
+    return List.unmodifiable([
+      for (final path in diff.stdout.split('\u0000'))
+        if (path.isNotEmpty) path,
+    ]);
+  }
+
+  static String _summarizePaths(List<String> paths) => paths.length <= 5
+      ? paths.join(', ')
+      : '${paths.take(5).join(', ')} …and ${paths.length - 5} more';
 
   /// Whether a local tag is safe to use as the input to the next push.
   ///
