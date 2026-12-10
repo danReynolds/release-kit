@@ -709,13 +709,13 @@ void main() {
             ),
           },
         );
-        final state = await GitTag(tools: tools, root: '/repo')
-            .inspectReleaseBinding(
-              tag: 'v1.0.0',
-              expectedCommit: later,
-              expectedManifestSha256: digest,
-              sourcePaths: ['packages/tool'],
-            );
+        final gitTag = GitTag(tools: tools, root: '/repo');
+        final state = await gitTag.inspectReleaseBinding(
+          tag: 'v1.0.0',
+          expectedCommit: later,
+          expectedManifestSha256: digest,
+          sourcePaths: ['packages/tool'],
+        );
         expect(state.verdict, Verdict.conflict);
         expect(state.sourceMismatch?.changedPaths, [
           'packages/tool/lib/tool.dart',
@@ -723,7 +723,8 @@ void main() {
         ]);
         expect(
           state.evidence['changed files'],
-          'packages/tool/lib/tool.dart, packages/tool/test/with space_test.dart',
+          'packages/tool/lib/tool.dart, '
+          'packages/tool/test/with space_test.dart',
         );
       });
 
