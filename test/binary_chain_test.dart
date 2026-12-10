@@ -387,11 +387,11 @@ void main() {
 
       final listed = await Process.run('tar', ['-tzf', file.path]);
       expect(listed.exitCode, 0, reason: listed.stderr as String);
-      expect((listed.stdout as String).split('\n').where((l) => l.isNotEmpty), [
-        'keybay',
-        'LICENSE',
-        'README.md',
-      ], reason: 'entries keep the order they were given');
+      expect(
+        (listed.stdout as String).split('\n').where((l) => l.isNotEmpty),
+        ['keybay', 'LICENSE', 'README.md'],
+        reason: 'entries keep the order they were given',
+      );
 
       final extracted = await Process.run('tar', [
         '-xzOf',

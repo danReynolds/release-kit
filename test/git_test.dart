@@ -767,10 +767,11 @@ void main() {
         'source commit': commit,
         'manifest sha256': digest,
       });
-      expect(result.tools.calls, [
-        'git ls-remote --tags origin',
-        'git cat-file tag $object',
-      ], reason: 'the tag is read from the listing of every tag');
+      expect(
+        result.tools.calls,
+        ['git ls-remote --tags origin', 'git cat-file tag $object'],
+        reason: 'the tag is read from the listing of every tag',
+      );
     });
 
     test('a different manifest binding is a public conflict', () async {
