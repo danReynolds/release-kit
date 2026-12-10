@@ -197,6 +197,38 @@ final class UnitSnapshot {
       targets.isNotEmpty &&
       targets.every((target) => states[target.id]!.isExact);
 
+  /// The source mismatch on this unit's tag when the version is already fully
+  /// released from an earlier commit whose unit files have since changed.
+  ///
+  /// Returns null when any non-tag target is not yet exact (an unfinished
+  /// release), when history or tag guards refuse the unit, or when the tag
+  /// conflict is anything other than a valid earlier release.
+  SourceBindingMismatch? get releasedSourceMismatch {
+    if (targets.isEmpty ||
+        stageReadProblem != null ||
+        historyProblems.isNotEmpty ||
+        tagProblems.isNotEmpty) {
+      return null;
+    }
+    final tagStep = release.tag;
+    if (tagStep == null) return null;
+    final tagState = states[tagStep.id];
+    final mismatch = tagState?.sourceMismatch;
+    if (tagState == null ||
+        tagState.verdict != Verdict.conflict ||
+        mismatch == null) {
+      return null;
+    }
+    final othersExact = targets.every(
+      (target) => target == tagStep || states[target.id]!.isExact,
+    );
+    return othersExact ? mismatch : null;
+  }
+
+  /// Whether this unit's declared version is already completely released from
+  /// an earlier commit whose source under this unit has since changed.
+  bool get releasedFromDifferentSource => releasedSourceMismatch != null;
+
   /// The public targets this release still publishes.
   List<Target> get remaining => [
     for (final target in targets)

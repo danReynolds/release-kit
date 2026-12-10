@@ -749,6 +749,7 @@ Future<int> _release(
           : interactive && stdin.hasTerminal && stdout.hasTerminal
           ? (prompt) => _promptOnTerminal(output, prompt)
           : null,
+      assumeYes: yes,
       allowInteractiveTools:
           interactive && stdin.hasTerminal && stdout.hasTerminal,
       stageOnly: stageOnly,

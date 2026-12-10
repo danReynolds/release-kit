@@ -127,8 +127,14 @@ final class SourceBindingMismatch {
   const SourceBindingMismatch({
     required this.releasedCommit,
     required this.currentCommit,
+    this.changedPaths = const [],
   });
 
   final String releasedCommit;
   final String currentCommit;
+
+  /// Tracked paths under the unit's source directories that differ between
+  /// [releasedCommit] and [currentCommit], when read. Empty when unavailable
+  /// or when no source paths were compared.
+  final List<String> changedPaths;
 }

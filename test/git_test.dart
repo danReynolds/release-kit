@@ -689,6 +689,44 @@ void main() {
         expect(result.state.sourceMismatch?.currentCommit, later);
       });
 
+      test('records changed paths when git diff-tree lists them', () async {
+        const quietDiff =
+            'git --literal-pathspecs diff-tree --quiet -r $commit^{commit} '
+            '$later -- packages/tool';
+        const nameDiff =
+            'git --literal-pathspecs diff-tree --no-commit-id --name-only -r '
+            '-z $commit^{commit} $later -- packages/tool';
+        final tools = RecordingTools(
+          results: {
+            'git ls-remote --tags origin': ok(
+              '$remote$commit\trefs/tags/v0.9.0\n',
+            ),
+            'git cat-file tag $object': ok(tagObject),
+            quietDiff: exit(1),
+            nameDiff: ok(
+              'packages/tool/lib/tool.dart\u0000'
+              'packages/tool/test/with space_test.dart\u0000',
+            ),
+          },
+        );
+        final state = await GitTag(tools: tools, root: '/repo')
+            .inspectReleaseBinding(
+              tag: 'v1.0.0',
+              expectedCommit: later,
+              expectedManifestSha256: digest,
+              sourcePaths: ['packages/tool'],
+            );
+        expect(state.verdict, Verdict.conflict);
+        expect(state.sourceMismatch?.changedPaths, [
+          'packages/tool/lib/tool.dart',
+          'packages/tool/test/with space_test.dart',
+        ]);
+        expect(
+          state.evidence['changed files'],
+          'packages/tool/lib/tool.dart, packages/tool/test/with space_test.dart',
+        );
+      });
+
       test('asks for the tagged commit when this clone lacks it', () async {
         final result = await prove(
           expectedCommit: later,
@@ -728,11 +766,10 @@ void main() {
         'source commit': commit,
         'manifest sha256': digest,
       });
-      expect(
-        result.tools.calls,
-        ['git ls-remote --tags origin', 'git cat-file tag $object'],
-        reason: 'the tag is read from the listing of every tag',
-      );
+      expect(result.tools.calls, [
+        'git ls-remote --tags origin',
+        'git cat-file tag $object',
+      ], reason: 'the tag is read from the listing of every tag');
     });
 
     test('a different manifest binding is a public conflict', () async {
