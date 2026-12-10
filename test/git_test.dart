@@ -690,18 +690,20 @@ void main() {
       });
 
       test('records changed paths when git diff-tree lists them', () async {
+        const quietDiff =
+            'git --literal-pathspecs diff-tree --quiet -r $commit^{commit} '
+            '$later -- packages/tool';
+        const nameDiff =
+            'git --literal-pathspecs diff-tree --no-commit-id --name-only -r '
+            '-z $commit^{commit} $later -- packages/tool';
         final tools = RecordingTools(
           results: {
             'git ls-remote --tags origin': ok(
               '$remote$commit\trefs/tags/v0.9.0\n',
             ),
             'git cat-file tag $object': ok(tagObject),
-            'git --literal-pathspecs diff-tree --quiet -r $commit^{commit} '
-                '$later -- packages/tool': exit(
-              1,
-            ),
-            'git --literal-pathspecs diff-tree --no-commit-id --name-only -r '
-                '-z $commit^{commit} $later -- packages/tool': ok(
+            quietDiff: exit(1),
+            nameDiff: ok(
               'packages/tool/lib/tool.dart\u0000'
               'packages/tool/test/with space_test.dart\u0000',
             ),

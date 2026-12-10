@@ -594,7 +594,7 @@ final class _FakeTools implements Tools {
       }
     }
     if (args.length >= 2 && args[0] == 'pub' && args[1] == 'token') {
-      return ToolResult(exitCode: 0, stdout: '', stderr: '');
+      return ToolResult(exitCode: 0, stdout: 'https://pub.dev\n', stderr: '');
     }
     return ToolResult(exitCode: 0, stdout: '', stderr: '');
   }
