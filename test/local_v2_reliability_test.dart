@@ -13,6 +13,7 @@ import 'package:rk/src/targets/github_release/client.dart';
 import 'package:rk/src/targets/homebrew/client.dart';
 import 'package:rk/src/targets/homebrew/module.dart';
 import 'package:rk/src/targets/target_module.dart';
+import 'package:rk/src/transforms/archive.dart';
 import 'package:rk/src/transforms/digest.dart';
 import 'package:rk/src/transforms/macos.dart';
 import 'package:test/test.dart';
@@ -589,6 +590,80 @@ void main() {
           const Duration(seconds: 3),
         );
         expect(exitCode, isNot(0));
+      },
+    );
+  });
+
+  group('Priority 3 integrity hardening', () {
+    test(
+      'ArchiveReader.decode rejects gzip payloads exceeding expanded limit',
+      () {
+        final largePayload = List<int>.filled(1024 * 1024, 0);
+        final compressed = GZipCodec().encode(largePayload);
+        expect(compressed.length, lessThan(8192));
+        expect(
+          () => ArchiveReader.decode(compressed, maxExpandedBytes: 16 * 1024),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('expanded size limit'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'GithubRelease downloads glob-metacharacter assets by exact asset id',
+      () async {
+        final payload = utf8.encode('exact-asset-bytes');
+        final sha = Sha256.hex(payload);
+        const assetName = 'tool-[1.0].tar.gz';
+        final tools = RecordingTools(
+          answers: (key) => switch (key) {
+            'gh api repos/owner/tool/releases/tags/v1.0.0' => ok(
+              jsonEncode({
+                'id': 99,
+                'tag_name': 'v1.0.0',
+                'draft': false,
+                'prerelease': false,
+                'assets': [
+                  {'id': 777, 'name': assetName},
+                ],
+              }),
+            ),
+            'gh api -H Accept: application/octet-stream '
+                'repos/owner/tool/releases/assets/777' =>
+              ok(utf8.decode(payload)),
+            _ => null,
+          },
+        );
+        final inspection =
+            await GithubRelease(
+              tools: tools,
+              repository: 'owner/tool',
+              workingDirectory: Directory.systemTemp.path,
+            ).inspectExact(
+              GithubReleaseExpectation(
+                tag: 'v1.0.0',
+                prerelease: false,
+                assetSha256: {assetName: sha},
+              ),
+            );
+
+        expect(inspection.isExact, isTrue, reason: inspection.detail);
+        expect(
+          tools.calls,
+          contains(
+            'gh api -H Accept: application/octet-stream '
+            'repos/owner/tool/releases/assets/777',
+          ),
+        );
+        expect(
+          tools.calls.where((c) => c.startsWith('gh release download')),
+          isEmpty,
+        );
       },
     );
   });

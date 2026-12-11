@@ -128,15 +128,42 @@ class ArchiveEntry {
 final class ArchiveReader {
   ArchiveReader._(this.artifact, this.files, this._modes);
 
-  /// Decodes and checks [archive], keeping every file it carries.
-  factory ArchiveReader.decode(List<int> archive) {
+  /// Upper bound on decompressed tar bytes accepted by [ArchiveReader.decode]
+  /// so a malicious or corrupt gzip stream cannot exhaust host memory.
+  static const int defaultMaxExpandedBytes = 512 * 1024 * 1024;
+
+  /// Decodes and checks [archive], keeping every file it carries while
+  /// enforcing a streaming limit of [maxExpandedBytes] on decompressed data.
+  factory ArchiveReader.decode(
+    List<int> archive, {
+    int maxExpandedBytes = defaultMaxExpandedBytes,
+  }) {
     final List<int> tar;
     try {
-      tar = GZipCodec().decode(archive);
+      tar = _decodeGzipBounded(archive, maxExpandedBytes: maxExpandedBytes);
+    } on FormatException {
+      rethrow;
     } on Object catch (error) {
       throw FormatException('archive is not valid gzip: $error');
     }
     return ArchiveReader.decodeTar(tar);
+  }
+
+  static Uint8List _decodeGzipBounded(
+    List<int> archive, {
+    required int maxExpandedBytes,
+  }) {
+    final sink = _BoundedBytesSink(maxExpandedBytes);
+    final input = GZipCodec().decoder.startChunkedConversion(sink);
+    const chunkSize = 64 * 1024;
+    for (var offset = 0; offset < archive.length; offset += chunkSize) {
+      final end = offset + chunkSize < archive.length
+          ? offset + chunkSize
+          : archive.length;
+      input.add(archive.sublist(offset, end));
+    }
+    input.close();
+    return sink.takeBytes();
   }
 
   /// Checks an already expanded archive. A download can enforce a streaming
@@ -318,4 +345,28 @@ void _requireSafeName(String name) {
       parts.any((part) => part.isEmpty || part == '.' || part == '..')) {
     throw FormatException('archive entry has an unsafe name: $name');
   }
+}
+
+final class _BoundedBytesSink implements Sink<List<int>> {
+  _BoundedBytesSink(this.maxBytes);
+
+  final int maxBytes;
+  final BytesBuilder _builder = BytesBuilder(copy: false);
+  var _total = 0;
+
+  @override
+  void add(List<int> data) {
+    _total += data.length;
+    if (_total > maxBytes) {
+      throw FormatException(
+        'archive exceeds expanded size limit ($maxBytes bytes)',
+      );
+    }
+    _builder.add(data);
+  }
+
+  @override
+  void close() {}
+
+  Uint8List takeBytes() => _builder.takeBytes();
 }

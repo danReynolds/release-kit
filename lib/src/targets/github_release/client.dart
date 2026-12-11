@@ -253,7 +253,11 @@ class GithubRelease {
       final reads = <String, Future<({List<int>? bytes, String? problem})>>{
         for (final name in names)
           if (_publishedDigest(release, name) == null)
-            name: _downloadAssetBytes(tag, name),
+            name: _downloadAssetBytes(
+              tag,
+              name,
+              assetId: release?.assetMetadata?[name]?.id,
+            ),
       };
       final completed = await Future.wait([
         for (final entry in reads.entries)
@@ -386,10 +390,36 @@ class GithubRelease {
     );
   }
 
+  static final _globMeta = RegExp(r'[*?\[\]\\]');
+
   Future<({List<int>? bytes, String? problem})> _downloadAssetBytes(
     String tag,
-    String name,
-  ) async {
+    String name, {
+    String? assetId,
+  }) async {
+    if (_globMeta.hasMatch(name)) {
+      if (assetId == null) {
+        return (
+          bytes: null,
+          problem:
+              '$name contains glob metacharacters and has no asset id for '
+              'exact download',
+        );
+      }
+      final downloaded = await tools.run('gh', [
+        'api',
+        '-H',
+        'Accept: application/octet-stream',
+        'repos/$repository/releases/assets/$assetId',
+      ], workingDirectory: workingDirectory);
+      if (!downloaded.ok) {
+        return (
+          bytes: null,
+          problem: '$name could not be downloaded: ${downloaded.summary}',
+        );
+      }
+      return (bytes: downloaded.bytes, problem: null);
+    }
     final Directory scratch;
     try {
       scratch = await Directory.systemTemp.createTemp('rk-gh-inspect-');
@@ -399,6 +429,7 @@ class GithubRelease {
         problem: 'published asset bytes could not be read: $error',
       );
     }
+    ProcessGuard.trackScratch(scratch);
     try {
       // The output filename is ours rather than the asset name. Apart from
       // avoiding path traversal, this makes existence an unambiguous receipt
@@ -435,6 +466,7 @@ class GithubRelease {
         problem: 'published asset bytes could not be read: $error',
       );
     } finally {
+      ProcessGuard.untrackScratch(scratch);
       try {
         await scratch.delete(recursive: true);
       } on Object {
