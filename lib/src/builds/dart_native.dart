@@ -3,6 +3,9 @@ import 'dart:io';
 
 import 'package:yaml/yaml.dart';
 
+import '../transforms/digest.dart';
+import '../engine/resolve.dart';
+import '../engine/source_tree.dart';
 import '../engine/tools.dart';
 import 'capability.dart';
 
@@ -15,39 +18,279 @@ bool hasDartBuildHooks(String directory, String repositoryRoot) {
     '.dart_tool/package_config.json',
   );
   if (config == null) return false;
-  final packages =
-      (jsonDecode(config.readAsStringSync()) as Map)['packages'] as List;
-  final roots = {
-    for (final package in packages)
-      package['name'] as String: Directory.fromUri(
-        config.uri.resolve(package['rootUri'] as String),
-      ).uri,
-  };
-  final graph =
-      jsonDecode(
-            File.fromUri(
-              config.uri.resolve('package_graph.json'),
-            ).readAsStringSync(),
-          )
-          as Map;
-  final dependencies = {
-    for (final package in graph['packages'] as List)
-      package['name'] as String: (package['dependencies'] as List)
-          .cast<String>(),
-  };
-  final pubspec = dartBuildFile(directory, repositoryRoot, 'pubspec.yaml')!;
-  final name = (loadYaml(pubspec.readAsStringSync()) as Map)['name'] as String;
-  final pending = [name];
-  final visited = <String>{};
-  while (pending.isNotEmpty) {
-    final package = pending.removeLast();
-    if (!visited.add(package)) continue;
-    if (File.fromUri(roots[package]!.resolve('hook/build.dart')).existsSync()) {
-      return true;
+  final graphFile = File.fromUri(config.uri.resolve('package_graph.json'));
+  if (!graphFile.existsSync()) return false;
+  try {
+    final packages =
+        (jsonDecode(config.readAsStringSync()) as Map)['packages'] as List;
+    final roots = {
+      for (final package in packages)
+        package['name'] as String: Directory.fromUri(
+          config.uri.resolve(package['rootUri'] as String),
+        ).uri,
+    };
+    final graph = jsonDecode(graphFile.readAsStringSync()) as Map;
+    final dependencies = {
+      for (final package in graph['packages'] as List)
+        package['name'] as String: (package['dependencies'] as List)
+            .cast<String>(),
+    };
+    final pubspec = dartBuildFile(directory, repositoryRoot, 'pubspec.yaml');
+    if (pubspec == null) return false;
+    final name =
+        (loadYaml(pubspec.readAsStringSync()) as Map)['name'] as String?;
+    if (name == null) return false;
+    final pending = [name];
+    final visited = <String>{};
+    while (pending.isNotEmpty) {
+      final package = pending.removeLast();
+      if (!visited.add(package)) continue;
+      final root = roots[package];
+      if (root != null &&
+          File.fromUri(root.resolve('hook/build.dart')).existsSync()) {
+        return true;
+      }
+      pending.addAll(dependencies[package] ?? const []);
     }
-    pending.addAll(dependencies[package] ?? const []);
+    return false;
+  } on Object {
+    return false;
+  }
+}
+
+/// Cheap, zero-side-effect check for whether [project] uses Dart native build
+/// hooks — used during preflight before any private staging work begins.
+///
+/// Checks the project's own `hook/build.dart`, transitive workspace/path
+/// sibling `hook/build.dart` files in [tree] / [resolution], and (when present
+/// on disk) the workspace's resolved `.dart_tool/package_config.json`.
+bool projectUsesDartBuildHooks(
+  ResolvedProject project,
+  SourceTree tree, {
+  Resolution? resolution,
+  String? workspaceRoot,
+}) {
+  if (tree.exists(project.fileAt('hook/build.dart'))) return true;
+  if (resolution != null) {
+    final byName = {
+      for (final member in resolution.allProjects) member.name: member,
+    };
+    final visited = <String>{project.name};
+    final pending = <ResolvedProject>[project];
+    while (pending.isNotEmpty) {
+      final current = pending.removeLast();
+      for (final dep in current.pubspec.dependencies.keys) {
+        if (!visited.add(dep)) continue;
+        final sibling = byName[dep];
+        if (sibling == null) continue;
+        if (tree.exists(sibling.fileAt('hook/build.dart'))) return true;
+        pending.add(sibling);
+      }
+    }
+  }
+  if (workspaceRoot != null) {
+    final projectDir = project.directoryIn(workspaceRoot);
+    if (hasDartBuildHooks(projectDir, workspaceRoot)) return true;
   }
   return false;
+}
+
+/// Expands `{arch}` in a container image reference to `amd64` (`linux-x64`) or
+/// `arm64` (`linux-arm64`).
+String expandLinuxBuildImage(String template, String platform) => template
+    .replaceAll('{arch}', platform.endsWith('-x64') ? 'amd64' : 'arm64');
+
+/// Pinned, SHA-256-verified built-in Dockerfile for standard Dart native-hook
+/// builds on Linux (Ubuntu 22.04 / glibc 2.35, C/C++/CMake toolchain, stock
+/// Dart 3.13.5, and the rk-dart-build helper for `-D` compile-time defines).
+///
+/// Used automatically when a project has Dart native hooks and declares
+/// neither `binary.linux_dockerfile` nor `RK_DART_BUILD_IMAGE`.
+const defaultLinuxBuildDockerfile = r'''
+# Built-in rk Linux native-hook builder: Ubuntu 22.04 / glibc 2.35 (arm64/x64).
+FROM ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+ARG TARGETARCH
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip build-essential clang cmake pkg-config patchelf git \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
+      arm64) arch=arm64; checksum=19a731647c3ed55058ee46dde00330150e6a8729bb6121b4a31e86084c8a3e6d ;; \
+      amd64) arch=x64; checksum=ea864bc64df30a6b8bdf30b2e32550f7717d9a890de8f40293aeabb924fe232b ;; \
+      *) exit 64 ;; \
+    esac \
+ && curl -fsSL --retry 3 "https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.5/sdk/dartsdk-linux-${arch}-release.zip" -o /tmp/dart.zip \
+ && echo "$checksum  /tmp/dart.zip" | sha256sum -c - \
+ && unzip -q /tmp/dart.zip -d /opt && rm /tmp/dart.zip
+ENV PATH="/opt/dart-sdk/bin:$PATH"
+
+RUN curl -fsSL --retry 3 https://github.com/danReynolds/release-kit/releases/download/dart-build-patch-3.13.5-1/rk-dart-build-3.13.5-1-source.tar.gz -o /tmp/helper.tar.gz \
+ && echo 'e507671d5bb0ef3f34d9e31a69d01a3c19b27e65dc6d74653125b79981783d1c  /tmp/helper.tar.gz' | sha256sum -c - \
+ && mkdir /opt/rk-dart-build && tar -xzf /tmp/helper.tar.gz -C /opt/rk-dart-build --strip-components=1 \
+ && rm /tmp/helper.tar.gz \
+ && curl -fsSL --retry 3 https://raw.githubusercontent.com/danReynolds/release-kit/04f53573d611c7b89c119883d7d1e82f976643f3/tool/dart_build_patch/rebuild.sh -o /opt/rk-dart-build/rebuild.sh \
+ && echo 'a10ffa4ab9bb9b9adac5ebb9927df14a0ba56453badcef536d4b762665beca16  /opt/rk-dart-build/rebuild.sh' | sha256sum -c - \
+ && curl -fsSL --retry 3 https://raw.githubusercontent.com/danReynolds/release-kit/04f53573d611c7b89c119883d7d1e82f976643f3/tool/dart_build_patch/rk-dart-build -o /opt/rk-dart-build/rk-dart-build \
+ && echo '91cb94fa92866a1c94330501e7c44a096596ad22eec4ee6da9126148692489c3  /opt/rk-dart-build/rk-dart-build' | sha256sum -c - \
+ && chmod +x /opt/rk-dart-build/rebuild.sh /opt/rk-dart-build/rk-dart-build \
+ && /opt/rk-dart-build/rebuild.sh /opt/dart-sdk \
+ && rm -rf /opt/rk-dart-build/packages
+ENV PATH="/opt/rk-dart-build:$PATH"
+''';
+
+/// Deterministic local image tag for a committed Dockerfile (or rk's built-in
+/// default), keyed by its SHA-256 digest so edits automatically rebuild.
+String dockerfileBuildImageTag({
+  required String projectName,
+  required String platform,
+  required List<int> dockerfileBytes,
+}) {
+  final arch = platform.endsWith('-x64') ? 'amd64' : 'arm64';
+  final safeName = projectName
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9._-]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  final hash = Sha256.hex(dockerfileBytes).substring(0, 12);
+  return 'rk-linux-build-${safeName.isEmpty ? 'app' : safeName}-$arch:$hash';
+}
+
+/// Resolves (and builds/caches if absent) the Linux container image used for a
+/// native-hook build:
+/// 1. Explicit [envImage] override (`RK_DART_BUILD_IMAGE`),
+/// 2. Project-declared [dockerfile] (`binary.linux_dockerfile`), or
+/// 3. rk's built-in [defaultLinuxBuildDockerfile] out of the box.
+Future<
+  ({
+    String? image,
+    String? imageId,
+    bool isDefault,
+    String? problem,
+    String? transcript,
+  })
+>
+ensureLinuxBuildImage({
+  required Tools tools,
+  required String runtime,
+  required String platform,
+  required String repositoryRoot,
+  required String projectName,
+  String? envImage,
+  String? dockerfile,
+  void Function()? onBuildImage,
+}) async {
+  if (envImage != null && envImage.isNotEmpty) {
+    final tag = expandLinuxBuildImage(envImage, platform);
+    final inspected = await tools.run(runtime, [
+      'image',
+      'inspect',
+      '--format',
+      '{{.Id}}',
+      tag,
+    ]);
+    return (
+      image: tag,
+      imageId: inspected.ok ? inspected.stdout.trim() : null,
+      isDefault: false,
+      problem: null,
+      transcript: null,
+    );
+  }
+  final isDefault = dockerfile == null || dockerfile.isEmpty;
+  final List<int> dockerfileBytes;
+  if (isDefault) {
+    dockerfileBytes = utf8.encode(defaultLinuxBuildDockerfile);
+  } else {
+    final dockerfileFile = File('$repositoryRoot/$dockerfile');
+    if (!dockerfileFile.existsSync()) {
+      return (
+        image: null,
+        imageId: null,
+        isDefault: false,
+        problem: 'Linux build Dockerfile "$dockerfile" was not found',
+        transcript: null,
+      );
+    }
+    dockerfileBytes = dockerfileFile.readAsBytesSync();
+  }
+  final tag = dockerfileBuildImageTag(
+    projectName: isDefault ? 'default' : projectName,
+    platform: platform,
+    dockerfileBytes: dockerfileBytes,
+  );
+  final existing = await tools.run(runtime, [
+    'image',
+    'inspect',
+    '--format',
+    '{{.Id}}',
+    tag,
+  ]);
+  if (existing.ok && existing.stdout.trim().isNotEmpty) {
+    return (
+      image: tag,
+      imageId: existing.stdout.trim(),
+      isDefault: isDefault,
+      problem: null,
+      transcript: null,
+    );
+  }
+  onBuildImage?.call();
+  final arch = platform.endsWith('-x64') ? 'amd64' : 'arm64';
+  final ToolResult built;
+  if (isDefault) {
+    final scratch = Directory.systemTemp.createTempSync('rk-default-linux-');
+    try {
+      final file = File('${scratch.path}/Dockerfile')
+        ..writeAsBytesSync(dockerfileBytes);
+      built = await tools.run(runtime, [
+        'build',
+        '--platform',
+        'linux/$arch',
+        '-f',
+        file.path,
+        '-t',
+        tag,
+        scratch.path,
+      ]);
+    } finally {
+      if (scratch.existsSync()) scratch.deleteSync(recursive: true);
+    }
+  } else {
+    built = await tools.run(runtime, [
+      'build',
+      '--platform',
+      'linux/$arch',
+      '-f',
+      '$repositoryRoot/$dockerfile',
+      '-t',
+      tag,
+      repositoryRoot,
+    ]);
+  }
+  if (!built.ok) {
+    return (
+      image: null,
+      imageId: null,
+      isDefault: isDefault,
+      problem: isDefault
+          ? 'failed to build rk\'s default Linux build image: ${built.summary}'
+          : 'failed to build Linux image from $dockerfile: ${built.summary}',
+      transcript: built.transcript,
+    );
+  }
+  final after = await tools.run(runtime, [
+    'image',
+    'inspect',
+    '--format',
+    '{{.Id}}',
+    tag,
+  ]);
+  return (
+    image: tag,
+    imageId: after.ok ? after.stdout.trim() : null,
+    isDefault: isDefault,
+    problem: null,
+    transcript: null,
+  );
 }
 
 File? dartBuildFile(String directory, String repositoryRoot, String name) {
@@ -97,6 +340,185 @@ bool dartBuildIsLocked(String directory, String repositoryRoot) {
   }
 }
 
+/// Result of probing whether this host can compile a Dart native-hook CLI
+/// that requires `--format=aot-snapshot` and/or `-D` compile-time defines.
+final class NativeBuildHelperProbe {
+  const NativeBuildHelperProbe({
+    required this.ready,
+    this.compiler,
+    this.helper,
+    this.detail,
+    this.remedy,
+  });
+
+  final bool ready;
+
+  /// Paired Dart SDK `bin/dart` executable to use for `pub get`, compilation,
+  /// and bundling `dartaotruntime`.
+  final String? compiler;
+
+  /// Resolved `rk-dart-build` helper path when the stock SDK lacks required
+  /// flags; null when the stock SDK supports them natively.
+  final String? helper;
+  final String? detail;
+  final String? remedy;
+}
+
+/// Probes whether [compiler] (or a paired `rk-dart-build` + Dart SDK) can
+/// build a native-hook CLI on this host.
+///
+/// Resolution order:
+/// 1. Stock [compiler] natively supports the required `dart build cli` flags
+///    (when [helper] is not explicitly forced).
+/// 2. Explicit [helper] (or `rk-dart-build` on PATH) paired with [compiler].
+/// 3. Standard local install layout under `$HOME/.local/share/rk-dart-build`
+///    paired with `$HOME/.local/share/dart/*/bin/dart` (when [helper] was not
+///    explicitly forced).
+Future<NativeBuildHelperProbe> probeLocalNativeBuildHelper({
+  required Tools tools,
+  required String compiler,
+  String? helper,
+  required bool separateAot,
+  required bool hasDefines,
+  String? workingDirectory,
+  Map<String, String>? environment,
+}) async {
+  final env = environment ?? Platform.environment;
+  var needsHelper = helper != null;
+  if (!needsHelper && (separateAot || hasDefines)) {
+    try {
+      final help = await tools.run(compiler, const [
+        'build',
+        'cli',
+        '--help',
+      ], workingDirectory: workingDirectory);
+      needsHelper =
+          !help.ok ||
+          (separateAot && !help.stdout.contains('--format')) ||
+          (hasDefines && !help.stdout.contains('--define'));
+    } on ProcessException {
+      needsHelper = true;
+    }
+  }
+  if (!needsHelper) {
+    return NativeBuildHelperProbe(
+      ready: true,
+      compiler: compiler,
+      detail: 'native Dart SDK',
+    );
+  }
+
+  final sdkRoot = File(compiler).absolute.parent.parent.path;
+  final primaryHelper = helper ?? 'rk-dart-build';
+  if (await _helperAcceptsSdk(
+    tools,
+    primaryHelper,
+    sdkRoot,
+    workingDirectory: workingDirectory,
+  )) {
+    return NativeBuildHelperProbe(
+      ready: true,
+      compiler: compiler,
+      helper: primaryHelper,
+      detail: 'rk-dart-build',
+    );
+  }
+
+  // Only search standard user-local directories when RK_DART_BUILD_TOOL was
+  // not explicitly set to a specific helper path.
+  if (helper == null) {
+    final home = env['HOME'] ?? env['USERPROFILE'];
+    if (home != null && home.isNotEmpty) {
+      final candidates = _discoverLocalHelperPairs(home);
+      for (final pair in candidates) {
+        final pairSdk = File(pair.dart).absolute.parent.parent.path;
+        if (await _helperAcceptsSdk(
+          tools,
+          pair.helper,
+          pairSdk,
+          workingDirectory: workingDirectory,
+        )) {
+          final sdkName = File(
+            pairSdk,
+          ).uri.pathSegments.where((segment) => segment.isNotEmpty).lastOrNull;
+          return NativeBuildHelperProbe(
+            ready: true,
+            compiler: pair.dart,
+            helper: pair.helper,
+            detail: sdkName == null
+                ? 'rk-dart-build (local)'
+                : 'rk-dart-build (paired Dart $sdkName)',
+          );
+        }
+      }
+    }
+  }
+
+  return const NativeBuildHelperProbe(
+    ready: false,
+    detail: 'rk-dart-build + matching stock Dart 3.13.5 SDK not found',
+    remedy:
+        'Install stock Dart 3.13.5 under ~/.local/share/dart/3.13.5 and '
+        'rk-dart-build under ~/.local/share/rk-dart-build/ (or put both on '
+        'PATH / set RK_DART_BUILD_TOOL). Setup: '
+        'https://github.com/danReynolds/release-kit/tree/main/tool/dart_build_patch',
+  );
+}
+
+Future<bool> _helperAcceptsSdk(
+  Tools tools,
+  String helperCommand,
+  String sdkRoot, {
+  String? workingDirectory,
+}) async {
+  try {
+    final ready = await tools.run(helperCommand, [
+      sdkRoot,
+      '--help',
+    ], workingDirectory: workingDirectory);
+    return ready.ok;
+  } on ProcessException {
+    return false;
+  }
+}
+
+List<({String helper, String dart})> _discoverLocalHelperPairs(String home) {
+  final helperRoot = Directory('$home/.local/share/rk-dart-build');
+  final dartRoot = Directory('$home/.local/share/dart');
+  if (!helperRoot.existsSync() || !dartRoot.existsSync()) return const [];
+
+  final helpers = <String>[];
+  final direct = File('${helperRoot.path}/rk-dart-build');
+  if (direct.existsSync()) helpers.add(direct.path);
+  try {
+    final entries = helperRoot.listSync(followLinks: false).toList()
+      ..sort((a, b) => b.path.compareTo(a.path));
+    for (final entry in entries.whereType<Directory>()) {
+      final candidate = File('${entry.path}/rk-dart-build');
+      if (candidate.existsSync()) helpers.add(candidate.path);
+    }
+  } on FileSystemException {
+    return const [];
+  }
+
+  final darts = <String>[];
+  try {
+    final entries = dartRoot.listSync(followLinks: false).toList()
+      ..sort((a, b) => b.path.compareTo(a.path));
+    for (final entry in entries.whereType<Directory>()) {
+      final candidate = File('${entry.path}/bin/dart');
+      if (candidate.existsSync()) darts.add(candidate.path);
+    }
+  } on FileSystemException {
+    return const [];
+  }
+
+  return [
+    for (final helper in helpers)
+      for (final dart in darts) (helper: helper, dart: dart),
+  ];
+}
+
 /// Native hooks run on the target OS/architecture. A Linux container is an
 /// ordinary build environment supplied by the operator, not an RK SDK manager.
 Future<ToolResult> buildDartNative({
@@ -112,6 +534,7 @@ Future<ToolResult> buildDartNative({
   required bool locked,
   String? helper,
   String? image,
+  String? pubCacheDir,
   bool separateAot = true,
   void Function()? onCompile,
 }) async {
@@ -182,14 +605,23 @@ Future<ToolResult> buildDartNative({
     ], workingDirectory: directory);
   }
   final runtime = await capabilities.containerRuntime();
-  if (!platform.startsWith('linux-') ||
-      runtime == null ||
-      image == null ||
-      image.isEmpty) {
+  if (!platform.startsWith('linux-')) {
     return _failure(
-      '$platform native hooks need a matching build environment. '
-      'Start Docker or Podman and set RK_DART_BUILD_IMAGE to a Linux image '
-      'with Dart and the dependencies required by the package hooks.',
+      '$platform native hooks must be built natively on a $platform host.',
+    );
+  }
+  if (runtime == null) {
+    return _failure(
+      '$platform native hooks need Docker or Podman running on this host. '
+      'Start Docker Desktop (or podman) and re-run. For custom Linux system '
+      'libraries, declare binary.linux_dockerfile in release.toml or set '
+      'RK_DART_BUILD_IMAGE.',
+    );
+  }
+  if (image == null || image.isEmpty) {
+    return _failure(
+      '$platform native hooks need a Linux build image. Declare '
+      'binary.linux_dockerfile in release.toml or set RK_DART_BUILD_IMAGE.',
     );
   }
   final root = Directory(repositoryRoot).absolute.path;
@@ -214,6 +646,9 @@ Future<ToolResult> buildDartNative({
     }
     user = ids.map((id) => id.stdout.trim()).join(':');
   }
+  if (pubCacheDir != null) {
+    Directory(pubCacheDir).createSync(recursive: true);
+  }
   onCompile?.call();
   return tools.run(runtime, [
     'run',
@@ -226,6 +661,13 @@ Future<ToolResult> buildDartNative({
       if (runtime == 'podman') '--userns=keep-id',
       '-e',
       'HOME=/tmp',
+    ],
+    if (pubCacheDir != null) ...[
+      '-e',
+      'PUB_CACHE=/tmp/rk-pub-cache',
+      '-v',
+      '$pubCacheDir:/tmp/rk-pub-cache',
+    ] else if (user != null) ...[
       '-e',
       'PUB_CACHE=/tmp/rk-pub-cache',
     ],

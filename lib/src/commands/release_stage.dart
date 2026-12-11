@@ -4,9 +4,11 @@ import 'dart:io';
 import '../asset_build.dart';
 import '../binary_chain.dart';
 import '../builds/capability.dart';
+import '../builds/dart_native.dart';
 import '../builds/macos_identity.dart';
 import '../engine/diagnostic.dart';
 import '../engine/git.dart';
+import '../engine/process_guard.dart';
 import '../engine/publish_target.dart';
 import '../engine/receipt.dart';
 import '../engine/resolve.dart';
@@ -30,6 +32,7 @@ final class StageRunner {
     required this.tools,
     required this.capabilities,
     required this.targets,
+    this.confirm,
   });
 
   final GitState initialGit;
@@ -39,6 +42,11 @@ final class StageRunner {
 
   /// The modules that prepare each target's work.
   final TargetCatalog targets;
+
+  /// Asks the operator at a terminal when a staging prerequisite (such as
+  /// multiple matching signing certificates) needs a choice; null in
+  /// non-interactive or `--yes` runs.
+  final Future<String?> Function(String prompt)? confirm;
 
   // One bound across the repository, not four more builds for every unit.
   // Pub validation and compilation compete for the same CPU and memory.
@@ -100,7 +108,13 @@ final class StageRunner {
       ]);
     }
     if (!check.reusable && MacIdentity.signs(unit)) {
-      run.identity = await MacIdentity.settle(tools, output, unit, initialGit);
+      run.identity = await MacIdentity.settle(
+        tools,
+        output,
+        unit,
+        initialGit,
+        confirm: confirm,
+      );
       if (run.identity == null) return false;
     }
     return true;
@@ -123,9 +137,18 @@ final class StageRunner {
     // Stopped before any work: the board this unit owns goes, and on a
     // board units share its rows say they were not attempted.
     void abandon() => board == null ? rows.abandon() : board.discard();
-    final warnings = <({Diagnostic warning, String target})>[];
     if (check.reusable) {
       final receipt = check.receipt!;
+      for (final work in release.work) {
+        if (work != release.barrier &&
+            receipt.producers.containsKey(work.name)) {
+          output.report.step(
+            work,
+            verdict: Verdict.exact,
+            detail: 'validated in the release stage',
+          );
+        }
+      }
       rows.restore(receipt);
       board?.settle(title: '${unit.name} ${unit.version} · already staged');
       deferStageWarnings(output, release, receipt);
@@ -146,6 +169,7 @@ final class StageRunner {
         stage.begin();
       } on Object catch (error) {
         abandon();
+        output.report.acted = true;
         output.problem(
           Diagnostic(
             code: 'RK-STAGE-001',
@@ -155,6 +179,7 @@ final class StageRunner {
                 'rk stage ${unit.name}',
             evidence: '$error',
           ),
+          unit: unit.name,
         );
         output.halt(Stop.refused);
         return false;
@@ -163,6 +188,15 @@ final class StageRunner {
 
     rows.restore(stage.receipt!);
     final completed = {...stage.receipt!.producers.keys};
+    for (final work in release.work) {
+      if (work != release.barrier && completed.contains(work.name)) {
+        output.report.step(
+          work,
+          verdict: Verdict.exact,
+          detail: 'validated in the release stage',
+        );
+      }
+    }
 
     // Producers build from the commit the stage names, read once into
     // memory when anything remains to produce; each exports it into a
@@ -175,6 +209,7 @@ final class StageRunner {
         source = await stage.captureSource();
       } on Object catch (error) {
         abandon();
+        output.report.acted = true;
         output.problem(
           Diagnostic(
             code: 'RK-STAGE-003',
@@ -184,6 +219,7 @@ final class StageRunner {
                 'rk stage ${unit.name}',
             evidence: '$error',
           ),
+          unit: unit.name,
         );
         output.halt(Stop.refused);
         return false;
@@ -208,6 +244,15 @@ final class StageRunner {
           warnings: produced.warnings,
           outputs: produced.outputs,
         );
+        final smoke = produced.evidence['smoke'];
+        final unproven = smoke is Map && smoke['status'] == 'not-executed';
+        if (!unproven) {
+          output.report.step(
+            work,
+            verdict: Verdict.exact,
+            detail: 'validated in the release stage',
+          );
+        }
         rows.restore(stage.receipt!);
         return null;
       } on Object catch (error) {
@@ -222,6 +267,7 @@ final class StageRunner {
     Future<Stop?> runTargetStage(Work work) async {
       final target = release.preparing(work)!;
       try {
+        output.report.acted = true;
         final produced = await targets
             .moduleFor(target.target)
             .prepare(
@@ -237,10 +283,6 @@ final class StageRunner {
               ),
               work,
             );
-        warnings.addAll([
-          for (final warning in produced.warnings)
-            (warning: warning, target: target.id),
-        ]);
         return settle(work, produced);
       } on Object catch (error) {
         _discardUnrecorded(stage, work.outputs);
@@ -344,8 +386,9 @@ final class StageRunner {
     ]);
 
     for (final chain in lanes.values) {
+      final directory = Directory(chain.repositoryRoot);
+      ProcessGuard.untrackScratch(directory);
       try {
-        final directory = Directory(chain.repositoryRoot);
         if (directory.existsSync()) directory.deleteSync(recursive: true);
       } on Object catch (error) {
         _stageOperationProblem('the ${unit.name} producer lane cleanup', error);
@@ -388,11 +431,8 @@ final class StageRunner {
     );
     rows.restore(stage.receipt!);
     board?.settle(title: '${unit.name} ${unit.version} · staged');
-    for (final (:warning, :target) in warnings) {
-      output.deferWarning(warning, unit: unit.name, target: target);
-    }
-    // And what the work an interrupted run recorded found: it is not done
-    // again, and its warnings are said with this run's, each once.
+    // Every stage warning — produced in this run or restored from an
+    // interrupted run — is persisted in the receipt and emitted once here.
     deferStageWarnings(output, release, stage.receipt!);
     return true;
   }
@@ -513,12 +553,19 @@ final class StageRunner {
   ) {
     final compiler = stage.sdk.executable;
     final directory = Directory.systemTemp.createTempSync('rk-lane-');
+    ProcessGuard.trackScratch(directory);
     try {
       source.export(directory.path, reader: project.name);
     } on Object {
+      ProcessGuard.untrackScratch(directory);
       directory.deleteSync(recursive: true);
       rethrow;
     }
+    final hooks = projectUsesDartBuildHooks(
+      project,
+      source,
+      workspaceRoot: initialGit.root,
+    );
     return BinaryChain(
       tools: tools,
       output: output,
@@ -526,6 +573,13 @@ final class StageRunner {
       repositoryRoot: directory.path,
       capabilities: capabilities,
       compilerExecutable: compiler,
+      linuxPubCacheDir: [
+        initialGit.root,
+        '.rk',
+        'cache',
+        'linux-pub-cache',
+      ].join(Platform.pathSeparator),
+      knownNativeHooks: hooks ? true : null,
     );
   }
 

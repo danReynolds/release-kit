@@ -3,9 +3,11 @@ import 'dart:io';
 
 import '../../engine/assets.dart';
 import '../../engine/diagnostic.dart';
+import '../../engine/process_guard.dart';
 import '../../engine/publish_target.dart';
 import '../../engine/resolve.dart';
 import '../../engine/stage.dart';
+import '../../engine/tools.dart';
 import '../../engine/unit_release.dart';
 import '../../engine/verdict.dart';
 import '../github_release/client.dart';
@@ -81,8 +83,10 @@ final class HomebrewTargetModule extends TargetModule {
     final current = await _publishedFormula(context, unit, project: project);
     if (!current.inspection.isExact) {
       if (current.inspection.isAbsent ||
-          publicFormula.evidence['public formula'] == 'absent') {
-        // The GitHub release is not public yet. Ordinary staging will render
+          (publicFormula.evidence['public formula'] == 'absent' &&
+              current.inspection.verdict != Verdict.conflict)) {
+        // The GitHub release is not public yet (or this is a first formula
+        // check without a conflicting release). Ordinary staging will render
         // the formula from the exact archives it is about to publish.
         return publicFormula;
       }
@@ -202,6 +206,102 @@ final class HomebrewTargetModule extends TargetModule {
   );
 
   @override
+  bool get needsSignIn => true;
+
+  /// With [signIn], confirms a GitHub CLI session and write access to the
+  /// Homebrew tap before any permanent target acts.
+  @override
+  Future<TargetReadiness> ready(
+    TargetReadinessContext context,
+    ResolvedUnit unit, {
+    required bool signIn,
+  }) async {
+    if (!signIn) return const TargetReadiness();
+    ToolResult status;
+    try {
+      status = await context.tools.run('gh', const [
+        'auth',
+        'status',
+        '--active',
+        '--hostname',
+        'github.com',
+      ], workingDirectory: context.git.root);
+    } on ProcessException {
+      status = ToolResult(exitCode: -1, stdout: '', stderr: '');
+    }
+    if (!status.ok) {
+      return TargetReadiness.refused(
+        Diagnostic(
+          code: 'RK-GITHUB-010',
+          message: 'the GitHub CLI has no usable session',
+          remedy:
+              'Run gh auth login from a terminal, then re-run rk release '
+              '${unit.name}.',
+        ),
+      );
+    }
+    final tap =
+        unit.homebrewTap ??
+        (context.git.originUrl == null
+            ? null
+            : unit.tapFor(context.git.originUrl!));
+    if (tap != null) {
+      ToolResult view;
+      try {
+        view = await context.tools.run('gh', [
+          'repo',
+          'view',
+          tap,
+          '--json',
+          'viewerPermission',
+        ], workingDirectory: context.git.root);
+      } on ProcessException {
+        view = ToolResult(exitCode: -1, stdout: '', stderr: '');
+      }
+      if (!view.ok) {
+        return TargetReadiness.refused(
+          Diagnostic(
+            code: 'RK-BREW-004',
+            message: 'the Homebrew tap $tap is not accessible',
+            remedy:
+                'verify $tap exists on GitHub and your gh account can access '
+                'it (or set homebrew.tap in release.toml), then re-run '
+                'rk release ${unit.name}.',
+          ),
+        );
+      }
+      final trimmed = view.stdout.trim();
+      if (trimmed.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(trimmed);
+          if (decoded is Map && decoded['viewerPermission'] is String) {
+            final permission = (decoded['viewerPermission'] as String)
+                .toUpperCase();
+            if (!const {'ADMIN', 'MAINTAIN', 'WRITE'}.contains(permission)) {
+              return TargetReadiness.refused(
+                Diagnostic(
+                  code: 'RK-BREW-004',
+                  message:
+                      'the signed-in GitHub account cannot push to $tap '
+                      '($permission)',
+                  remedy:
+                      'grant write access to $tap or sign in with an account '
+                      'that can push to it (gh auth login), then re-run '
+                      'rk release ${unit.name}.',
+                ),
+              );
+            }
+          }
+        } on FormatException {
+          // A non-JSON response does not prove a missing permission; the push
+          // remains authoritative.
+        }
+      }
+    }
+    return const TargetReadiness(note: 'signed in');
+  }
+
+  @override
   Future<TargetActOutcome> publish(
     TargetReleaseContext context,
     ResolvedUnit unit,
@@ -249,21 +349,27 @@ final class HomebrewTargetModule extends TargetModule {
         problem: 'a temporary checkout could not be created: $error',
       );
     }
-    final outcome =
-        await HomebrewTap(
-          tools: context.tools,
-          tap: unit.tapFor(repository),
-          checkout: '${scratch.path}/tap',
-        ).update(
-          formulaPath: 'Formula/${ReleaseAssets.formulaName(executable)}',
-          contents: utf8.decode(formula),
-          message: '$executable ${project.version}',
-          authority: authority,
-        );
+    ProcessGuard.trackScratch(scratch);
+    final TapOutcome outcome;
     try {
-      scratch.deleteSync(recursive: true);
-    } on FileSystemException {
-      // Public truth, not scratch cleanup, decides the target.
+      outcome =
+          await HomebrewTap(
+            tools: context.tools,
+            tap: unit.tapFor(repository),
+            checkout: '${scratch.path}/tap',
+          ).update(
+            formulaPath: 'Formula/${ReleaseAssets.formulaName(executable)}',
+            contents: utf8.decode(formula),
+            message: '$executable ${project.version}',
+            authority: authority,
+          );
+    } finally {
+      ProcessGuard.untrackScratch(scratch);
+      try {
+        scratch.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Public truth, not scratch cleanup, decides the target.
+      }
     }
     return TargetActOutcome(
       ok: outcome.ok,

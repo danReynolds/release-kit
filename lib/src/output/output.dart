@@ -791,6 +791,65 @@ class Output {
       state: RuntimeState.failure,
     );
     if (diagnostic.remedy != null) say(diagnostic.remedy!, depth: depth + 1);
+    if (diagnostic.evidence case final evidence?) {
+      final excerpt = _evidenceExcerpt(
+        evidence,
+        message: diagnostic.message,
+        remedy: diagnostic.remedy,
+      );
+      for (final line in excerpt) {
+        say(line, depth: depth + 1, role: VisualRole.secondary);
+      }
+    }
+  }
+
+  /// Extracts a concise tail of failure lines from native tool [evidence] so
+  /// an operator sees why a build or check failed without opening `.rk/diagnosis`.
+  static List<String> _evidenceExcerpt(
+    String evidence, {
+    required String message,
+    String? remedy,
+  }) {
+    const maxLines = 6;
+    const maxLineLength = 160;
+    final rawLines = evidence.split(RegExp(r'\r?\n'));
+
+    // Prefer stderr when the evidence is a ToolResult.transcript.
+    final stderrIndex = rawLines.indexWhere(
+      (line) => line.trim() == '--- stderr ---',
+    );
+    final candidateLines = stderrIndex >= 0
+        ? rawLines.sublist(stderrIndex + 1)
+        : rawLines;
+
+    List<String> meaningful(Iterable<String> lines) => [
+      for (final raw in lines)
+        if (raw.trim().isNotEmpty &&
+            !RegExp(r'^exit -?\d+$').hasMatch(raw.trim()) &&
+            raw.trim() != '--- stdout ---' &&
+            raw.trim() != '--- stderr ---')
+          raw.trimRight(),
+    ];
+
+    var lines = meaningful(candidateLines);
+    if (lines.isEmpty && stderrIndex >= 0) {
+      lines = meaningful(rawLines.sublist(0, stderrIndex));
+    }
+    if (lines.isEmpty) return const [];
+
+    // Avoid echoing lines that are already shown in the message or remedy.
+    final shown = '$message\n${remedy ?? ''}';
+    if (lines.every((line) => shown.contains(line.trim()))) return const [];
+
+    final truncated = lines.length > maxLines;
+    final tail = truncated ? lines.sublist(lines.length - maxLines) : lines;
+    return [
+      if (truncated) '... (${lines.length - maxLines} earlier lines omitted)',
+      for (final line in tail)
+        line.length > maxLineLength
+            ? '${line.substring(0, maxLineLength - 1)}…'
+            : line,
+    ];
   }
 
   /// Every problem in one pass, so a fix cycle is one edit round.

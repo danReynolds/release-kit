@@ -125,7 +125,7 @@ class PublishedIdentity {
     // public, so even a 404 for it is a failure to ask, not an absence.
     final viewed = await tools.run('gh', [
       'api',
-      'repos/$repository/releases/tags/$tag',
+      'repos/$repository/releases/tags/${Uri.encodeComponent(tag)}',
     ], workingDirectory: workingDirectory);
     if (!viewed.ok) {
       return IdentityReading.unreadable(

@@ -238,7 +238,10 @@ class Inspector {
     }
 
     final publishes = release.targets
-        .where((target) => target.isPermanent)
+        .where(
+          (target) =>
+              target.isPermanent || target.kind == StepKind.publishRelease,
+        )
         .map((target) => states[target.id])
         .whereType<Inspection>()
         .toList();

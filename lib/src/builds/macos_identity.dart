@@ -54,14 +54,23 @@ final class MacIdentity {
     Tools tools,
     Output output,
     ResolvedUnit unit,
-    GitState git,
-  ) async {
+    GitState git, {
+    Future<String?> Function(String prompt)? confirm,
+  }) async {
     final project = _project(unit)!;
     final live = output.board(
       '${unit.name} ${unit.version} · preparing stage',
       delay: briefPhase,
       heartbeat: true,
     );
+    var boardDiscarded = false;
+    void discardBoard() {
+      if (!boardDiscarded) {
+        boardDiscarded = true;
+        live.discard();
+      }
+    }
+
     final row = live.add(
       '${unit.name}/release-inputs',
       'Release inputs',
@@ -98,16 +107,18 @@ final class MacIdentity {
       output,
       unit,
       publishedRequirement,
+      confirm: confirm,
+      onBeforePrompt: discardBoard,
     );
     if (certificate == null) {
-      live.conclude();
+      if (!boardDiscarded) live.conclude();
       return null;
     }
     final codeId = publishedRequirement == null
         ? project.executable
         : identifierOf(publishedRequirement);
     if (codeId == null || codeId.isEmpty) {
-      live.conclude();
+      if (!boardDiscarded) live.conclude();
       output.problem(
         Diagnostic(
           code: 'RK-SIGN-009',
@@ -118,8 +129,10 @@ final class MacIdentity {
       output.halt(Stop.refused);
       return null;
     }
-    row.complete('checked');
-    live.discard();
+    if (!boardDiscarded) {
+      row.complete('checked');
+      discardBoard();
+    }
     return MacIdentity(
       codeId: codeId,
       certificate: certificate.name,
@@ -151,8 +164,10 @@ final class MacIdentity {
     Tools tools,
     Output output,
     ResolvedUnit unit,
-    String? publishedRequirement,
-  ) async {
+    String? publishedRequirement, {
+    Future<String?> Function(String prompt)? confirm,
+    void Function()? onBeforePrompt,
+  }) async {
     final signer = MacOsSigner(tools: tools);
     final certificates = await signer.availableIdentities();
     Diagnostic? refusal;
@@ -210,6 +225,19 @@ final class MacIdentity {
                 .where((c) => c.team == teamOf(publishedRequirement))
                 .length >
             1) {
+      final matching = certificates
+          .where((c) => c.team == teamOf(publishedRequirement))
+          .toList();
+      final chosen = await _pickCertificate(
+        output,
+        matching,
+        confirm: confirm,
+        onBeforePrompt: onBeforePrompt,
+        heading:
+            'Multiple certificates match team '
+            '${teamOf(publishedRequirement)}:',
+      );
+      if (chosen != null) return chosen;
       refusal = Diagnostic(
         code: 'RK-SIGN-011',
         message:
@@ -217,23 +245,35 @@ final class MacIdentity {
             '${teamOf(publishedRequirement)}, and rk will not '
             'guess which one distributes this',
         remedy:
-            'leave one Developer ID Application certificate for that '
-            'team in the login keychain.',
+            'run interactively in a terminal to choose one, or leave one '
+            'Developer ID Application certificate for that team in the login '
+            'keychain.',
       );
     } else if (publishedRequirement == null && certificates.length > 1) {
       // With a published requirement the team is derived from it and the
       // sign step picks by that, so several certificates are fine. Without
       // one, nothing says which of them distributes this — and the first
       // signing is what makes the answer permanent.
+      final chosen = await _pickCertificate(
+        output,
+        certificates,
+        confirm: confirm,
+        onBeforePrompt: onBeforePrompt,
+        heading:
+            'Multiple Developer ID certificates are installed '
+            '(the first signed release fixes the team for future updates):',
+      );
+      if (chosen != null) return chosen;
       refusal = Diagnostic(
         code: 'RK-SIGN-008',
         message:
             'this machine has ${certificates.length} Developer ID '
             'certificates and nothing published says which distributes this',
         remedy:
-            'release once from a machine with one '
-            '(${certificates.map((c) => c.team).join(', ')}), and every '
-            'release after derives it from what users installed.',
+            'run interactively in a terminal to choose one, or release once '
+            'from a machine with one '
+            '(${certificates.map((c) => c.team).join(', ')}); every release '
+            'after derives it from what users installed.',
       );
     }
 
@@ -247,6 +287,42 @@ final class MacIdentity {
         : certificates!.singleWhere(
             (certificate) => certificate.team == teamOf(publishedRequirement),
           );
+  }
+
+  /// Asks the operator at a terminal to pick one of [candidates] by number.
+  /// Returns null (causing a fail-closed refusal) when non-interactive, when
+  /// the operator cancels, or when the answer is not a valid choice index.
+  static Future<SigningIdentity?> _pickCertificate(
+    Output output,
+    List<SigningIdentity> candidates, {
+    required Future<String?> Function(String prompt)? confirm,
+    required void Function()? onBeforePrompt,
+    required String heading,
+  }) async {
+    if (confirm == null || !output.isTerminal) return null;
+    onBeforePrompt?.call();
+    output.blank();
+    output.heading(heading);
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      final shortSha1 = candidate.sha1.length >= 8
+          ? candidate.sha1.substring(0, 8)
+          : candidate.sha1;
+      output.line(
+        '${i + 1}) ${candidate.name}',
+        mark: Mark.none,
+        note: shortSha1,
+        depth: 1,
+      );
+    }
+    final answer = await confirm(
+      'Choose certificate [1-${candidates.length}] (Enter to cancel): ',
+    );
+    final index = int.tryParse(answer?.trim() ?? '');
+    if (index == null || index < 1 || index > candidates.length) {
+      return null;
+    }
+    return candidates[index - 1];
   }
 
   /// The designated requirement of the newest already-published release,
@@ -300,15 +376,19 @@ final class MacIdentity {
 
     for (final tag in history.tags!) {
       final scratch = Directory.systemTemp.createTempSync('rk-identity-');
-      final reading = await published.read(
-        tag: tag,
-        executable: project.executable!,
-        into: '${scratch.path}/published-identity',
-      );
+      final IdentityReading reading;
       try {
-        scratch.deleteSync(recursive: true);
-      } on FileSystemException {
-        // The published identity answer does not depend on scratch cleanup.
+        reading = await published.read(
+          tag: tag,
+          executable: project.executable!,
+          into: '${scratch.path}/published-identity',
+        );
+      } finally {
+        try {
+          scratch.deleteSync(recursive: true);
+        } on FileSystemException {
+          // The published identity answer does not depend on scratch cleanup.
+        }
       }
       switch (reading.answer) {
         case IdentityAnswer.found:

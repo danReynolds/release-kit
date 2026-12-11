@@ -275,13 +275,13 @@ void main() {
     test(
       'a cross build names the target and checks it in a container',
       () async {
+        final smokeCommand =
+            'docker run --rm --network=none --read-only --cap-drop=ALL '
+            '--security-opt=no-new-privileges --platform linux/amd64 '
+            '-v ${buildRoot.path}:/w:ro '
+            'debian:bookworm-slim /w/keybay --version';
         final tools = _TimeoutRecordingTools(
-          results: {
-            'docker run --rm --platform linux/amd64 -v ${buildRoot.path}:/w:ro '
-                'debian:bookworm-slim /w/keybay --version': ok(
-              'keybay 0.2.0\n',
-            ),
-          },
+          results: {smokeCommand: ok('keybay 0.2.0\n')},
         );
         final outcome =
             await DartCliBuilder(

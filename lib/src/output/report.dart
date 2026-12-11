@@ -323,6 +323,7 @@ enum ReportSection {
   init('init'),
   cleanup('cleanup'),
   plan('plan'),
+  doctor('doctor'),
   installations('installations'),
   releaseChoices('release_choices');
 

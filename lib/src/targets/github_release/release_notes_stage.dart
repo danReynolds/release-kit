@@ -29,6 +29,7 @@ Future<Produced> prepareReleaseNotes(StageRun run, Work work) async {
             'validation saw a heading for it; the file changed since, '
             'or this is a bug in rk',
       ),
+      unit: unit.name,
     );
     return const Produced.failed(Stop.refused);
   }
@@ -44,6 +45,7 @@ Future<Produced> prepareReleaseNotes(StageRun run, Work work) async {
             'the release body is this entry — write what changed '
             'under each ${unit.version} heading',
       ),
+      unit: unit.name,
     );
     return const Produced.failed(Stop.refused);
   }
@@ -62,6 +64,7 @@ String? _releaseNotes(ResolvedUnit unit, SourceTree source) {
     if (body == null) return null;
     entries.add((project: project.name, body: body));
   }
+  if (entries.any((entry) => entry.body.isEmpty)) return '';
   if (entries.length == 1) return entries.single.body;
   return entries
       .map((entry) => '## ${entry.project}\n\n${entry.body}')

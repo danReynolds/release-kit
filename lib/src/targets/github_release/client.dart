@@ -1,10 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../../engine/process_guard.dart';
 import '../../engine/reconciliation.dart';
 import '../../engine/tools.dart';
 import '../../engine/verdict.dart';
 import '../../transforms/digest.dart';
+
+part 'draft_publish.dart';
+part 'models.dart';
 
 /// Publishes a set of assets as one immutable release.
 ///
@@ -252,7 +256,11 @@ class GithubRelease {
       final reads = <String, Future<({List<int>? bytes, String? problem})>>{
         for (final name in names)
           if (_publishedDigest(release, name) == null)
-            name: _downloadAssetBytes(tag, name),
+            name: _downloadAssetBytes(
+              tag,
+              name,
+              assetId: release?.assetMetadata?[name]?.id,
+            ),
       };
       final completed = await Future.wait([
         for (final entry in reads.entries)
@@ -385,10 +393,36 @@ class GithubRelease {
     );
   }
 
+  static final _globMeta = RegExp(r'[*?\[\]\\]');
+
   Future<({List<int>? bytes, String? problem})> _downloadAssetBytes(
     String tag,
-    String name,
-  ) async {
+    String name, {
+    String? assetId,
+  }) async {
+    if (_globMeta.hasMatch(name)) {
+      if (assetId == null) {
+        return (
+          bytes: null,
+          problem:
+              '$name contains glob metacharacters and has no asset id for '
+              'exact download',
+        );
+      }
+      final downloaded = await tools.run('gh', [
+        'api',
+        '-H',
+        'Accept: application/octet-stream',
+        'repos/$repository/releases/assets/$assetId',
+      ], workingDirectory: workingDirectory);
+      if (!downloaded.ok) {
+        return (
+          bytes: null,
+          problem: '$name could not be downloaded: ${downloaded.summary}',
+        );
+      }
+      return (bytes: downloaded.bytes, problem: null);
+    }
     final Directory scratch;
     try {
       scratch = await Directory.systemTemp.createTemp('rk-gh-inspect-');
@@ -398,6 +432,7 @@ class GithubRelease {
         problem: 'published asset bytes could not be read: $error',
       );
     }
+    ProcessGuard.trackScratch(scratch);
     try {
       // The output filename is ours rather than the asset name. Apart from
       // avoiding path traversal, this makes existence an unambiguous receipt
@@ -434,372 +469,13 @@ class GithubRelease {
         problem: 'published asset bytes could not be read: $error',
       );
     } finally {
+      ProcessGuard.untrackScratch(scratch);
       try {
         await scratch.delete(recursive: true);
       } on Object {
         // Scratch cleanup cannot change what the forge answered.
       }
     }
-  }
-
-  /// Creates a private draft, fills and validates it, then publishes it.
-  ///
-  /// GitHub has no atomic multi-asset public create. A single
-  /// `gh release create <assets...>` still creates the public release before
-  /// every upload is known complete. The only safe transaction boundary is a
-  /// draft: asset failures leave private debris, while the final PATCH is the
-  /// sole act that can make the already-complete inventory public.
-  Future<PublishOutcome> publish({
-    required String tag,
-    required String title,
-    required String notesPath,
-    required List<GithubReleaseAssetUpload> assets,
-    required bool prerelease,
-    void Function(GithubPublishEvent event, int current, int total)? onProgress,
-  }) async {
-    var draftEffect = DraftEffect.none;
-    PublishOutcome failed(String problem, {String? transcript}) =>
-        PublishOutcome.failed(
-          problem,
-          draftEffect: draftEffect,
-          transcript: transcript,
-        );
-
-    final url = 'https://github.com/$repository/releases/tag/$tag';
-    // The stage was checked against its receipt just before this act, so
-    // its files are read here, not checked again.
-    final String notes;
-    try {
-      notes = File(notesPath).readAsStringSync();
-    } on Object catch (error) {
-      return failed('the staged release notes could not be read: $error');
-    }
-    final ordered = [...assets]
-      ..sort((left, right) => left.publicName.compareTo(right.publicName));
-    final names = [for (final asset in ordered) asset.publicName];
-    final assetSha256 = {
-      for (final asset in ordered) asset.publicName: asset.sha256,
-    };
-    final assetSizes = {
-      for (final asset in ordered) asset.publicName: asset.size,
-    };
-
-    onProgress?.call(GithubPublishEvent.drafting, 0, ordered.length);
-    final (drafts: existing, :listed) = await _drafts(tag);
-    if (existing == null) {
-      return failed(
-        listed.ok
-            ? "GitHub's release list could not be read"
-            : 'GitHub could not be read: ${listed.summary}',
-        // A list that did not parse is the whole release history; gh's
-        // failure is what is worth keeping.
-        transcript: listed.ok ? null : listed.transcript,
-      );
-    }
-    if (existing.length > 1) {
-      return failed(
-        '${existing.length} private drafts already use $tag; rk will not '
-        'choose, replace, or delete one',
-      );
-    }
-
-    final Directory scratch;
-    try {
-      scratch = await Directory.systemTemp.createTemp('rk-gh-publish-');
-    } on Object catch (error) {
-      return failed('the private draft could not be prepared: $error');
-    }
-    try {
-      String draftId;
-      late List<GithubReleaseAssetUpload> missing;
-      if (existing case [final candidate]) {
-        final observed = await _viewById(candidate.id);
-        if (observed is! _Found) {
-          return failed(
-            'private draft ${candidate.id} could not be read for recovery: '
-            '${observed.why}',
-          );
-        }
-        final reconciliation = _inspectDraftSubset(
-          observed.release,
-          tag: tag,
-          title: title,
-          body: notes,
-          expected: ordered,
-          prerelease: prerelease,
-        );
-        if (!reconciliation.inspection.isExact) {
-          return failed(
-            'private draft ${candidate.id} is not an exact resumable subset: '
-            '${reconciliation.inspection.detail ?? reconciliation.inspection.verdict.name}. '
-            '${_startOver(candidate.id)}',
-          );
-        }
-        draftId = candidate.id;
-        missing = reconciliation.missing;
-      } else {
-        final createInput = File('${scratch.path}/create.json');
-        await createInput.writeAsString(
-          jsonEncode({
-            'tag_name': tag,
-            'name': title,
-            'body': notes,
-            'draft': true,
-            'prerelease': prerelease,
-          }),
-        );
-        draftEffect = DraftEffect.uncertain;
-        final created = await tools.run('gh', [
-          'api',
-          '-X',
-          'POST',
-          'repos/$repository/releases',
-          '--input',
-          createInput.path,
-        ], workingDirectory: workingDirectory);
-
-        final createdId = _releaseIdIn(created.stdout);
-        if (createdId == null) {
-          final (drafts: afterCreate, listed: _) = await _drafts(tag);
-          if (afterCreate == null || afterCreate.length != 1) {
-            if (afterCreate?.isEmpty == true) draftEffect = DraftEffect.none;
-            return failed(
-              'the private draft could not be identified after create: '
-              '${created.summary}',
-              transcript: created.transcript,
-            );
-          }
-          draftId = afterCreate.single.id;
-        } else {
-          draftId = createdId;
-        }
-        draftEffect = DraftEffect.changed;
-        missing = ordered;
-      }
-
-      for (final (index, asset) in missing.indexed) {
-        onProgress?.call(
-          GithubPublishEvent.uploading,
-          index + 1,
-          missing.length,
-        );
-        final name = asset.publicName;
-        draftEffect = DraftEffect.uncertain;
-        final uploaded = await tools.run('gh', [
-          'api',
-          '-X',
-          'POST',
-          '-H',
-          'Content-Type: application/octet-stream',
-          '--input',
-          asset.stagedPath,
-          // An absolute upload endpoint keeps github.com as gh's auth
-          // authority. Selecting uploads.github.com with --hostname instead
-          // asks gh for a separate host login and builds an Enterprise-style
-          // /api/v3 URL, neither of which is the GitHub upload API.
-          'https://uploads.github.com/repos/$repository/releases/'
-              '$draftId/assets?name='
-              '${Uri.encodeQueryComponent(name)}',
-        ], workingDirectory: workingDirectory);
-        if (!uploaded.ok) {
-          final observed = await _viewById(draftId);
-          if (observed is _Found && !observed.release.isDraft) {
-            draftEffect = DraftEffect.changed;
-            return PublishOutcome.lostTrack(
-              'release $draftId became public before rk authorized '
-              'publication',
-              url: url,
-              draftEffect: draftEffect,
-              transcript: uploaded.transcript,
-            );
-          }
-          final named =
-              observed is _Found &&
-              observed.release.isDraft &&
-              observed.release.assets?.contains(name) == true;
-          if (!named) {
-            if (observed is! _Unreadable) {
-              draftEffect = DraftEffect.changed;
-            }
-            return failed(
-              'uploading $name to private draft $draftId did not complete: '
-              '${uploaded.summary}',
-              transcript: uploaded.transcript,
-            );
-          }
-          // A name in the draft inventory proves neither that the upload
-          // finished nor that it landed the staged bytes. Reconcile only from
-          // GitHub's digest on this exact private draft id.
-          draftEffect = DraftEffect.changed;
-          final reconciliation = _inspectDraftSubset(
-            observed.release,
-            tag: tag,
-            title: title,
-            body: notes,
-            expected: ordered,
-            prerelease: prerelease,
-          );
-          if (!reconciliation.inspection.isExact ||
-              reconciliation.missing.any(
-                (missing) => missing.publicName == name,
-              )) {
-            return failed(
-              'uploading $name to private draft $draftId could not be '
-              'reconciled by bytes: '
-              '${reconciliation.inspection.detail ?? reconciliation.inspection.verdict.name}. '
-              '${_startOver(draftId)}',
-              transcript: uploaded.transcript,
-            );
-          }
-        }
-        draftEffect = DraftEffect.changed;
-      }
-
-      // This is the publication gate. The draft must still be private and must
-      // already carry the complete inventory and staged bytes. Its title and
-      // notes are the ones this run created or resumed. Post-act inspection
-      // repeats the byte check against public reality; it is confirmation,
-      // not the first point at which bad bytes are found.
-      final beforePublish = await _viewById(draftId);
-      if (beforePublish is! _Found) {
-        return failed(
-          'private draft $draftId could not be read before publication: '
-          '${beforePublish.why}',
-        );
-      }
-      final draft = beforePublish.release;
-      if (!draft.isDraft) {
-        return PublishOutcome.lostTrack(
-          'release $draftId became public before rk authorized publication',
-          url: url,
-          draftEffect: draftEffect,
-        );
-      }
-      final surface = _compareRelease(
-        draft,
-        tag: tag,
-        expectedAssets: names.toSet(),
-        expectedPrerelease: prerelease,
-      );
-      if (!surface.isExact) {
-        return failed(
-          'private draft $draftId is incomplete: '
-          '${surface.detail ?? surface.verdict.name}',
-        );
-      }
-      final draftBytes = _inspectDraftAssets(draft, assetSha256, assetSizes);
-      if (!draftBytes.isExact) {
-        return failed(
-          'private draft $draftId does not contain the staged bytes: '
-          '${draftBytes.detail ?? draftBytes.verdict.name}',
-        );
-      }
-
-      onProgress?.call(
-        GithubPublishEvent.publishing,
-        ordered.length,
-        ordered.length,
-      );
-      final publishInput = File('${scratch.path}/publish.json');
-      await publishInput.writeAsString(
-        jsonEncode({'draft': false, 'prerelease': prerelease}),
-      );
-      final published = await tools.run('gh', [
-        'api',
-        '-X',
-        'PATCH',
-        'repos/$repository/releases/$draftId',
-        '--input',
-        publishInput.path,
-      ], workingDirectory: workingDirectory);
-
-      // The shared read-back decides what a failed response did.
-      if (published.ok) {
-        return PublishOutcome.published(url, draftEffect: draftEffect);
-      }
-      return PublishOutcome.lostTrack(
-        'publishing the complete draft did not return successfully: '
-        '${published.summary}',
-        url: url,
-        draftEffect: DraftEffect.uncertain,
-        transcript: published.transcript,
-      );
-    } on Object catch (error) {
-      return failed('the private release draft failed: $error');
-    } finally {
-      try {
-        await scratch.delete(recursive: true);
-      } on Object {
-        // Public truth does not depend on scratch cleanup.
-      }
-    }
-  }
-
-  ({Inspection inspection, List<GithubReleaseAssetUpload> missing})
-  _inspectDraftSubset(
-    _Release draft, {
-    required String tag,
-    required String title,
-    required String body,
-    required List<GithubReleaseAssetUpload> expected,
-    required bool prerelease,
-  }) {
-    if (!draft.isDraft) {
-      return (
-        inspection: const Inspection.conflict(
-          'the candidate release is not private',
-        ),
-        missing: const [],
-      );
-    }
-    if (!draft.titleReadable || !draft.bodyReadable || draft.assets == null) {
-      return (
-        inspection: const Inspection.unknown(
-          'the private draft metadata or inventory is unreadable',
-        ),
-        missing: const [],
-      );
-    }
-    final differences = <String, String>{};
-    if (draft.tag != tag) {
-      differences['tag'] = 'published ${draft.tag}, expected $tag';
-    }
-    if (draft.title != title) {
-      differences['title'] = 'private draft title differs';
-    }
-    if (draft.body != body) differences['body'] = 'private draft body differs';
-    if (draft.isPrerelease != prerelease) {
-      differences['prerelease'] = prerelease
-          ? 'private draft is stable, expected prerelease'
-          : 'private draft is a prerelease, expected stable';
-    }
-    final expectedNames = expected.map((asset) => asset.publicName).toSet();
-    final extra = draft.assets!.difference(expectedNames);
-    for (final name in extra) {
-      differences[name] = 'not in the frozen release inventory';
-    }
-    final missing = [
-      for (final asset in expected)
-        if (!draft.assets!.contains(asset.publicName)) asset,
-    ];
-    if (differences.isNotEmpty) {
-      return (
-        inspection: Inspection.conflict(
-          'private draft differs from the frozen release',
-          evidence: differences,
-        ),
-        missing: missing,
-      );
-    }
-    final present = expected
-        .where((asset) => draft.assets!.contains(asset.publicName))
-        .toList();
-    final bytes = _inspectDraftAssets(
-      draft,
-      {for (final asset in present) asset.publicName: asset.sha256},
-      {for (final asset in present) asset.publicName: asset.size},
-    );
-    return (inspection: bytes, missing: missing);
   }
 
   Future<_Lookup> _viewById(String id) async {
@@ -838,7 +514,7 @@ class GithubRelease {
     try {
       result = await tools.run('gh', [
         'api',
-        'repos/$repository/releases/tags/$tag',
+        'repos/$repository/releases/tags/${Uri.encodeComponent(tag)}',
       ], workingDirectory: workingDirectory);
     } on Object catch (error) {
       return _Unreadable('GitHub could not be read: $error');
@@ -868,7 +544,7 @@ class GithubRelease {
       if (decoded['tag_name'] is! String ||
           decoded['draft'] is! bool ||
           decoded['prerelease'] is! bool ||
-          decoded['id'] == null) {
+          decoded['id'] is! int) {
         return const _Unreadable(
           'GitHub answered without a readable release identity',
         );
@@ -1022,214 +698,4 @@ class GithubRelease {
       return null;
     }
   }
-}
-
-enum GithubPublishEvent { drafting, uploading, publishing }
-
-class _Release {
-  _Release({
-    required this.tag,
-    required this.isDraft,
-    required this.isPrerelease,
-    required this.id,
-    required this.assets,
-    required this.assetMetadata,
-    this.title,
-    this.body,
-    this.titleReadable = false,
-    this.bodyReadable = false,
-  });
-
-  final String tag;
-  final bool isDraft;
-  final bool isPrerelease;
-  final String id;
-
-  final String? title;
-  final String? body;
-  final bool titleReadable;
-  final bool bodyReadable;
-
-  /// Asset names, or null when rk could not read them.
-  final Set<String>? assets;
-
-  /// Server-computed facts for the assets in this exact release-id response.
-  final Map<String, _ReleaseAsset>? assetMetadata;
-}
-
-class _ReleaseAsset {
-  const _ReleaseAsset({
-    required this.id,
-    required this.state,
-    required this.size,
-    required this.digest,
-  });
-
-  final String? id;
-  final String? state;
-  final int? size;
-  final String? digest;
-}
-
-/// One exact staged file and the independent filename GitHub presents.
-class GithubReleaseAssetUpload {
-  const GithubReleaseAssetUpload({
-    required this.publicName,
-    required this.stagedPath,
-    required this.size,
-    required this.sha256,
-  });
-
-  final String publicName;
-  final String stagedPath;
-  final int size;
-  final String sha256;
-}
-
-/// The immutable GitHub Release identity recorded by a completed stage.
-class GithubReleaseExpectation {
-  GithubReleaseExpectation({
-    required this.tag,
-    required this.prerelease,
-    required Map<String, String> assetSha256,
-  }) : assetSha256 = Map.unmodifiable(assetSha256);
-
-  final String tag;
-  final bool prerelease;
-
-  /// Exact public asset name to lowercase or uppercase SHA-256.
-  final Map<String, String> assetSha256;
-}
-
-/// Public GitHub asset digests exposed only after release inventory checks.
-class GithubAssetDigestRead {
-  GithubAssetDigestRead._(this.inspection, Map<String, String> digests)
-    : digests = Map.unmodifiable(digests);
-
-  final Inspection inspection;
-  final Map<String, String> digests;
-}
-
-/// The public facts needed to verify a release after its local stage is gone.
-class GithubReleaseObservation {
-  const GithubReleaseObservation._(this.inspection, this._release);
-
-  const GithubReleaseObservation._failed(Inspection inspection)
-    : this._(inspection, null);
-
-  GithubReleaseObservation._exact(_Release release)
-    : this._(const Inspection.exact(detail: 'published'), release);
-
-  final Inspection inspection;
-  final _Release? _release;
-}
-
-bool _isSha256(String value) => RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(value);
-
-/// What asking the forge about one tag produced.
-sealed class _Lookup {
-  const _Lookup();
-
-  /// Why this is not the release asked for, said after "could not be
-  /// read".
-  String get why => switch (this) {
-    _Unreadable(:final reason) => reason,
-    _NotFound() => 'GitHub has no such release',
-    _Found() => 'GitHub answered with it',
-  };
-}
-
-class _NotFound extends _Lookup {
-  const _NotFound();
-}
-
-class _Found extends _Lookup {
-  const _Found(this.release);
-  final _Release release;
-}
-
-class _Unreadable extends _Lookup {
-  const _Unreadable(this.reason);
-  final String reason;
-}
-
-/// How an act at the forge ended.
-///
-/// Three outcomes rather than two: an act that succeeded but could not be
-/// confirmed is neither. Reporting it as failure sends an operator to fix
-/// something that may be finished, and reporting it as success claims knowledge
-/// rk does not have.
-class PublishOutcome {
-  const PublishOutcome._(
-    this.url,
-    this.problem,
-    this.confirmed, {
-    this.draftEffect = DraftEffect.none,
-    this.transcript,
-  });
-
-  const PublishOutcome.published(
-    String url, {
-    DraftEffect draftEffect = DraftEffect.none,
-  }) : this._(url, null, true, draftEffect: draftEffect);
-
-  /// No public release was confirmed. [draftEffect] records the separate
-  /// private transaction, which can have changed even though publication did
-  /// not happen.
-  const PublishOutcome.failed(
-    String problem, {
-    DraftEffect draftEffect = DraftEffect.none,
-    String? transcript,
-  }) : this._(
-         null,
-         problem,
-         false,
-         draftEffect: draftEffect,
-         transcript: transcript,
-       );
-
-  /// Something may exist that rk could not read back, so the next run must
-  /// inspect rather than assume.
-  const PublishOutcome.lostTrack(
-    String problem, {
-    String? url,
-    DraftEffect draftEffect = DraftEffect.none,
-    String? transcript,
-  }) : this._(
-         url,
-         problem,
-         false,
-         draftEffect: draftEffect,
-         transcript: transcript,
-       );
-
-  final String? url;
-  final String? problem;
-
-  /// Whether rk read back what it did.
-  final bool confirmed;
-
-  /// What this attempt did to GitHub's private draft surface.
-  final DraftEffect draftEffect;
-
-  /// What gh said when gh is what failed — the rest of the account behind
-  /// [problem]'s one line.
-  final String? transcript;
-
-  bool get ok => confirmed;
-
-  /// A public release may exist that rk could not verify.
-  bool get mayHaveActed => !confirmed && url != null;
-}
-
-/// The private half of GitHub's draft-first release transaction.
-enum DraftEffect {
-  /// No private mutation began.
-  none,
-
-  /// The current attempt made and observed a private change.
-  changed,
-
-  /// A private mutation was attempted and its result could not be determined.
-  uncertain,
 }

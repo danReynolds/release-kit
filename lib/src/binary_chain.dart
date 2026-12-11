@@ -35,6 +35,8 @@ class BinaryChain {
     required this.repositoryRoot,
     required this.capabilities,
     this.compilerExecutable = 'dart',
+    this.linuxPubCacheDir,
+    this.knownNativeHooks,
   });
 
   final Tools tools;
@@ -45,6 +47,8 @@ class BinaryChain {
   final String repositoryRoot;
   final HostCapabilities capabilities;
   final String compilerExecutable;
+  final String? linuxPubCacheDir;
+  final bool? knownNativeHooks;
 
   // ---- build ----
 
@@ -79,6 +83,9 @@ class BinaryChain {
           tools: tools,
           capabilities: capabilities,
           compilerExecutable: compilerExecutable,
+          nativeBuildDockerfile: project.linuxDockerfile,
+          projectName: project.name,
+          linuxPubCacheDir: linuxPubCacheDir,
         ).build(
           platform: platform,
           entryPoint: 'bin/$executable.dart',
@@ -87,8 +94,14 @@ class BinaryChain {
           repositoryRoot: repositoryRoot,
           expectedVersion: project.version.canonical,
           defines: project.dartDefines,
+          knownNativeHooks: knownNativeHooks,
           onProgress: (event) {
-            if (event == DartBuildEvent.testing) {
+            if (event == DartBuildEvent.preparingImage) {
+              progress?.begin((
+                running: 'building image',
+                failed: 'image build failed',
+              ));
+            } else if (event == DartBuildEvent.testing) {
               progress?.begin((running: 'testing', failed: 'test failed'));
             }
           },
@@ -129,7 +142,12 @@ class BinaryChain {
       }
       return Produced(
         outputs: outputs,
-        evidence: {'smoke': smoke, 'artifact': artifact.toJson()},
+        evidence: {
+          'smoke': smoke,
+          'artifact': artifact.toJson(),
+          if (built.buildImage case final image?) 'build_image': image,
+          if (built.buildImageId case final imageId?) 'build_image_id': imageId,
+        },
       );
     }
 
@@ -208,6 +226,14 @@ class BinaryChain {
         record['cdhashes'] = hashes;
       }
       if (pins.isNotEmpty) record['pinned_library_cdhashes'] = pins;
+      final verified = await signer.verifies(stage.pathOf(name));
+      if (!verified.ok) {
+        return fail(
+          'RK-SIGN-002',
+          'the signature on ${file.path} failed verification',
+          transcript: verified.transcript,
+        );
+      }
       signatures[file.path] = record;
     }
 

@@ -1,5 +1,7 @@
 import '../builds/capability.dart';
+import 'cargo.dart';
 import 'dart_workspace.dart';
+import 'diagnostic.dart';
 import 'pubspec.dart';
 import 'release_choice.dart';
 import 'source_tree.dart';
@@ -126,10 +128,20 @@ final class InitPlan {
       final binaryAvailable =
           packageUsable && oneExecutable && defaultBinaryPlatforms.isNotEmpty;
       final homebrewAvailable = binaryAvailable && githubAvailable;
+      final standaloneCli =
+          !registryAvailable &&
+          project.vetoesRegistry &&
+          binaryAvailable &&
+          githubAvailable;
       final selected = <ReleaseChoice>{
         if (registryAvailable) ReleaseChoice.pubDev,
         if (registryAvailable && tagAvailable && releasable == 1)
           ReleaseChoice.gitTag,
+        if (standaloneCli) ...{
+          ReleaseChoice.gitTag,
+          ReleaseChoice.githubRelease,
+          ReleaseChoice.binary,
+        },
       };
       final availability = <ReleaseChoice, InitAvailability>{
         ReleaseChoice.pubDev: registryAvailable
@@ -209,6 +221,9 @@ final class InitPlan {
       notices.add(
         '$vetoed excluded from registry publication by publish_to: none',
       );
+    }
+    for (final cargoNotice in _cargoNotices(tree)) {
+      notices.add(cargoNotice);
     }
     return InitPlan(
       candidates: candidates,
@@ -377,6 +392,38 @@ final class InitPlan {
   static String unitName(String package) {
     final cleaned = package.toLowerCase().replaceAll(RegExp('[^a-z0-9_-]'), '');
     return cleaned.isEmpty ? 'main' : cleaned;
+  }
+
+  static List<String> _cargoNotices(SourceTree tree) {
+    final cargoPaths =
+        tree
+            .trackedFiles()
+            .where(
+              (path) =>
+                  (path == 'Cargo.toml' || path.endsWith('/Cargo.toml')) &&
+                  !isExampleOrFixture(
+                    path == 'Cargo.toml'
+                        ? '.'
+                        : path.substring(0, path.length - '/Cargo.toml'.length),
+                  ),
+            )
+            .toList()
+          ..sort();
+    final found = <String>[];
+    for (final path in cargoPaths) {
+      final contents = tree.read(path);
+      if (contents == null) continue;
+      final manifest = readCargoManifest(contents, path, Diagnostics());
+      if (manifest == null) continue;
+      final dir = path == 'Cargo.toml'
+          ? '.'
+          : path.substring(0, path.length - '/Cargo.toml'.length);
+      found.add(
+        'Cargo crate "${manifest.name}" at $dir needs a hand-authored '
+        'build command in release.toml (see rk target list)',
+      );
+    }
+    return found;
   }
 
   static List<String> _defaultBinaryPlatformsFor(

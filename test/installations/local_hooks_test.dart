@@ -76,7 +76,7 @@ import 'dart:io';
 external int probe();
 Future<void> main(List<String> args) async {
   final input = await stdin.transform(utf8.decoder).join();
-  print(jsonEncode({'cwd': Directory.current.path, 'script': Platform.script.toFilePath(), 'args': args, 'input': input, 'native': probe(), 'identity': const String.fromEnvironment('probe.identity')}));
+  print(jsonEncode({'cwd': Directory.current.path, 'script': Platform.script.toFilePath(), 'executable': Platform.resolvedExecutable, 'args': args, 'input': input, 'native': probe(), 'identity': const String.fromEnvironment('probe.identity')}));
   stderr.writeln('app stderr');
   exitCode = args.contains('nonzero') ? 7 : 0;
 }
@@ -140,7 +140,9 @@ Future<void> main(List<String> args) async {
           caller.resolveSymbolicLinksSync(),
         );
         expect(
-          File(result['script'] as String).resolveSymbolicLinksSync(),
+          File(
+            (live ? result['script'] : result['executable']) as String,
+          ).resolveSymbolicLinksSync(),
           File(
             live ? entry.path : installed.commands['orbit']!.executable,
           ).resolveSymbolicLinksSync(),

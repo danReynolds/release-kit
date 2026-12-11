@@ -214,8 +214,11 @@ void main() {
       expect(legacy.commands.keys, prepared.commands.keys);
       record.writeAsStringSync(originalRecord);
       await apply(InstallationAction.use);
-      expect(Directory(prepared.location).existsSync(), isFalse);
+      // Clean checkout at the same commit reuses the prepared snapshot without
+      // recompiling.
+      expect(Directory(prepared.location).existsSync(), isTrue);
       final selected = store.selected(project)!.location;
+      expect(selected, prepared.location);
       final first = await launch();
       expect(first.exitCode, 0, reason: '${first.stderr}');
       expect(

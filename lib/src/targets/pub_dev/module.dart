@@ -204,6 +204,9 @@ final class PubDevTargetModule extends TargetModule {
           next: 'rk status ${unit.name}',
         );
 
+  @override
+  bool get needsSignIn => true;
+
   /// Before staging, the native configuration must publish where this
   /// target does; with [signIn], after the yes, Pub must hold a token or a
   /// session for it.
@@ -314,12 +317,19 @@ final class PubDevTargetModule extends TargetModule {
     Target target,
     TargetActOutcome acted,
   ) async {
+    // When the act failed without any possibility of having mutated pub.dev,
+    // one fresh read suffices — no need to poll for 10 seconds.
+    if (!acted.ok && !acted.mayHaveActed) {
+      context.reads.registry?.forget(target.coordinate);
+      return _inspect(context.reads, target, stage: context.stage);
+    }
     // pub.dev can take minutes to list an upload it accepted. One it refused,
     // or that never arrived, is not worth that wait: a lost response shows
     // within a few reads.
     final deadline = acted.ok
         ? context.confirmDeadline
         : context.confirmInterval * 2;
+    final wall = Stopwatch()..start();
     var waited = Duration.zero;
     while (true) {
       context.reads.registry?.forget(target.coordinate);
@@ -328,12 +338,13 @@ final class PubDevTargetModule extends TargetModule {
       // absence is, until the deadline.
       final settled =
           state.verdict == Verdict.exact || state.verdict == Verdict.conflict;
-      if (settled || waited >= deadline) {
-        if (state.isAbsent && waited >= deadline) {
+      final elapsed = wall.elapsed > waited ? wall.elapsed : waited;
+      if (settled || elapsed >= deadline) {
+        if (state.isAbsent && elapsed >= deadline) {
           final project = target.project!;
           return Inspection.absent(
             detail:
-                'pub.dev does not report it after ${waited.inSeconds}s: '
+                'pub.dev does not report it after ${elapsed.inSeconds}s: '
                 '${project.name} ${project.version}',
             evidence: state.evidence,
           );
@@ -368,6 +379,17 @@ final class PubDevTargetModule extends TargetModule {
               'Register its token using dart pub token add ${endpoint.origin}.',
         ),
       );
+    }
+    // Automated pub.dev publishing via GitHub Actions OIDC or GCP workload
+    // identity requires neither a stored token nor an interactive terminal.
+    final env = context.environment;
+    if (env['GITHUB_ACTIONS'] == 'true' &&
+        (env['ACTIONS_ID_TOKEN_REQUEST_URL'] ?? '').isNotEmpty &&
+        (env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'] ?? '').isNotEmpty) {
+      return const TargetReadiness(note: 'GitHub Actions OIDC');
+    }
+    if ((env['GOOGLE_APPLICATION_CREDENTIALS'] ?? '').isNotEmpty) {
+      return const TargetReadiness(note: 'service account');
     }
     final runInteractive = context.runInteractive;
     final stored = _sessionStored(context) == true;

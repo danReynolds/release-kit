@@ -10,6 +10,7 @@
 String? refNameIssue(String name) {
   if (name.isEmpty) return 'it is empty';
   if (name == '@') return 'a lone "@" is reserved';
+  if (name.startsWith('-')) return 'it cannot begin with "-"';
 
   for (final component in name.split('/')) {
     if (component.isEmpty) return 'it has an empty path component';

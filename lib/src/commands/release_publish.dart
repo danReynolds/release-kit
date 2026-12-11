@@ -363,8 +363,7 @@ final class Publication {
   ) async {
     final byTarget = <PublishTarget, List<Target>>{};
     for (final target in publishing) {
-      if (target.target != PublishTarget.pubDev &&
-          target.target != PublishTarget.githubRelease) {
+      if (!inspector.targets.moduleFor(target.target).needsSignIn) {
         continue;
       }
       if (_signedIn.contains(target.target)) continue;

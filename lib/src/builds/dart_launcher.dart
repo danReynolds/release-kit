@@ -21,8 +21,8 @@ int main(int argc, char **argv) {
   char *slash = strrchr(root, '/');
   if (slash == NULL) goto failed;
   *slash = '\\0';
-  int r = snprintf(runtime, sizeof(runtime), "%s/${runtimePath ?? 'lib/$executable/dartaotruntime'}", root);
-  int m = snprintf(module, sizeof(module), "%s/${modulePath ?? 'lib/$executable/app.aot'}", root);
+  int r = snprintf(runtime, sizeof(runtime), "%s/%s", root, "${runtimePath ?? 'lib/$executable/dartaotruntime'}");
+  int m = snprintf(module, sizeof(module), "%s/%s", root, "${modulePath ?? 'lib/$executable/app.aot'}");
   if (r < 0 || r >= sizeof(runtime) || m < 0 || m >= sizeof(module)) goto failed;
   char **args = calloc((size_t)argc + 2, sizeof(char *));
   if (args == NULL) goto failed;

@@ -5,6 +5,19 @@ import '../../engine/verdict.dart';
 import '../target_module.dart';
 import 'client.dart';
 
+/// Refusal when `tag.gpgSign` requires a signed release tag and Git has no
+/// `user.signingkey` configured.
+Diagnostic missingSigningKeyProblem(ResolvedUnit unit) => Diagnostic(
+  code: 'RK-TAG-005',
+  message:
+      'this project signs its release tags, and no signing key '
+      'is configured',
+  remedy:
+      'Set user.signingkey (with gpg.format=ssh for an SSH key), '
+      'or, to release ${unit.name} unsigned, clear tag.gpgSign and '
+      'know that its signed release history no longer continues.',
+);
+
 /// Creates and pushes one annotated release tag.
 ///
 /// Git's answer to the push is the read-back: it accepts a tag only as the
@@ -22,20 +35,14 @@ Future<TargetActOutcome> publishGitTag(
   // signing key alone, which may be there for commits, does not sign
   // release tags.
   final signed = git.tagSigningRequested;
+  // An interrupted run may have created the exact local tag without pushing
+  // it. Inspection validated that object, so it is pushed as it is.
+  final created = !git.hasTag(tag);
 
-  if (signed && !git.signingConfigured) {
+  if (created && signed && !git.signingConfigured) {
     return TargetActOutcome(
       ok: false,
-      diagnostic: Diagnostic(
-        code: 'RK-TAG-005',
-        message:
-            'this project signs its release tags, and no signing key '
-            'is configured',
-        remedy:
-            'Set user.signingkey (with gpg.format=ssh for an SSH key), '
-            'or, to release ${unit.name} unsigned, clear tag.gpgSign and '
-            'know that its signed release history no longer continues.',
-      ),
+      diagnostic: missingSigningKeyProblem(unit),
     );
   }
 
@@ -44,9 +51,6 @@ Future<TargetActOutcome> publishGitTag(
   final manifestSha256 =
       context.stage!.receipt!.files[ReleaseAssets.manifest]!.sha256;
   final String object;
-  // An interrupted run may have created the exact local tag without pushing
-  // it. Inspection validated that object, so it is pushed as it is.
-  final created = !git.hasTag(tag);
   if (created) {
     // The run's commit is the one its stage was built from.
     final made = await destination.create(

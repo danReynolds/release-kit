@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import '../builds/capability.dart';
+import '../builds/dart_native.dart';
 import '../builds/macos_identity.dart';
 import '../engine/assets.dart';
 import '../engine/changelog.dart';
@@ -15,6 +16,7 @@ import '../engine/release_dependencies.dart';
 import '../engine/resolve.dart';
 import '../engine/source_tree.dart';
 import '../engine/stage.dart';
+import '../engine/stage_plan.dart';
 import '../engine/tools.dart';
 import '../engine/unit_release.dart';
 import '../engine/unit_snapshot.dart';
@@ -24,6 +26,8 @@ import 'release_progress.dart';
 import 'release_publish.dart';
 import 'release_stage.dart';
 import '../engine/timings.dart';
+
+part 'release_partial.dart';
 
 /// Executes a release: inspect, act, inspect again, one step at a time — and
 /// decides everything rk refuses.
@@ -47,6 +51,7 @@ class ReleaseCommand {
     required this.output,
     required this.confirm,
     required this.allowInteractiveTools,
+    this.assumeYes = false,
     this.stageOnly = false,
     Stage Function(ResolvedUnit unit)? stageFor,
     Map<String, String> Function()? refreshEnvironment,
@@ -97,6 +102,11 @@ class ReleaseCommand {
   /// Asks the operator an ordinary yes/no question. Returns what they typed,
   /// or null when there is nobody to ask.
   final Future<String?> Function(String prompt)? confirm;
+
+  /// Whether `--yes` was passed to auto-accept ordinary publication
+  /// authorization. `--yes` must never silently bypass a source-mismatch
+  /// decision on an already-released unit.
+  final bool assumeYes;
 
   /// Whether a native provider may inherit this process's terminal.
   ///
@@ -158,6 +168,7 @@ class ReleaseCommand {
     tools: tools,
     capabilities: capabilities,
     targets: inspector.targets,
+    confirm: assumeYes ? null : confirm,
   );
 
   late final _publication = Publication(
@@ -207,7 +218,7 @@ class ReleaseCommand {
         );
         return ExitCodes.usage;
       }
-      return _runRepository(named);
+      return _runRepository(named, explicitUnit: true);
     }
     final problems = Diagnostics();
     final ordered = resolution.dependencyPlan.units(problems);
@@ -216,11 +227,14 @@ class ReleaseCommand {
       output.halt(Stop.refused);
       return ExitCodes.refused;
     }
-    return _runRepository(ordered);
+    return _runRepository(ordered, explicitUnit: false);
   }
 
-  Future<int> _runRepository(List<ResolvedUnit> selected) async {
-    final runs = await _prepareRepository(selected);
+  Future<int> _runRepository(
+    List<ResolvedUnit> selected, {
+    required bool explicitUnit,
+  }) async {
+    final runs = await _prepareRepository(selected, explicitUnit: explicitUnit);
     output.flushWarnings();
     if (runs == null) return ExitCodes.refused;
     if (stageOnly || runs.isEmpty) return ExitCodes.ok;
@@ -250,7 +264,10 @@ class ReleaseCommand {
   /// every unit's run, ready to publish, or null when one refused. A later
   /// preparation failure preserves earlier stages without acquiring
   /// sessions.
-  Future<List<UnitRun>?> _prepareRepository(List<ResolvedUnit> selected) async {
+  Future<List<UnitRun>?> _prepareRepository(
+    List<ResolvedUnit> selected, {
+    required bool explicitUnit,
+  }) async {
     _releasing = {
       for (final unit in selected)
         for (final project in unit.projects) project.name,
@@ -267,14 +284,19 @@ class ReleaseCommand {
     output.timeline.phase('preparing');
     // Every unit's destinations are read at once; each unit is then shown,
     // in release order, as its answers arrive.
-    final runs = [for (final unit in selected) _startReads(unit)];
-    for (final run in runs) {
+    final inspected = [for (final unit in selected) _startReads(unit)];
+    for (final run in inspected) {
       final read = await Timings.span(
         'inspect ${run.read.unit.name}',
         () => _inspectRelease(run),
       );
       if (!read) return null;
     }
+    final runs = await _resolvePartiallyReleased(
+      inspected,
+      explicitUnit: explicitUnit,
+    );
+    if (runs == null) return null;
     // Every unit's destinations are checked before any unit spends private
     // work: a conflict or an unready target in the last unit refuses before
     // the first one builds.
@@ -332,30 +354,18 @@ class ReleaseCommand {
     return staging.length > 1 ? output.holdingHalts(finish) : finish();
   }
 
-  /// Says once what this run stages or releases, and from which commit.
-  void _sayRun(List<ResolvedUnit> selected) {
-    final publishes = selected.any(
-      (unit) =>
-          unit.publish.isNotEmpty ||
-          unit.projects.any((project) => project.publish.isNotEmpty),
-    );
-    output.heading(
-      '${!stageOnly && publishes ? 'Releasing' : 'Staging'} '
-      '${_series([for (final unit in selected) '${unit.name} ${unit.version}'])}',
-    );
-    output.line(
-      [
-        tree.description.split('/').last,
-        '${git.branch ?? 'detached'}@${git.shortHead}',
-      ].join(' · '),
-      role: VisualRole.secondary,
-    );
-    output.blank();
-  }
-
   /// Whether nothing the snapshot read stops [read]'s unit before private
   /// work.
   bool _admit(UnitSnapshot read) {
+    if (!stageOnly &&
+        !read.released &&
+        read.remaining.any((target) => target.target == PublishTarget.gitTag)) {
+      if (git.unpushedProblem() case final unpushed?) {
+        output.problem(unpushed, unit: read.unit.name);
+        output.halt(Stop.refused);
+        return false;
+      }
+    }
     if (read.stageReadProblem case final problem?) {
       output.problem(problem, unit: read.unit.name);
       output.halt(Stop.refused);
@@ -513,7 +523,7 @@ class ReleaseCommand {
     }
     if (run.recovering) return true;
     if (!check.reusable) {
-      if (_refuseIfUnfinishable(unit) case final refusal?) {
+      if (await _refuseIfUnfinishable(unit) case final refusal?) {
         return refuse(refusal, Stop.refused);
       }
     }
@@ -624,85 +634,9 @@ class ReleaseCommand {
     return (ok: true, said: true, readyToPublish: stageOnly && !localOnly);
   }
 
-  /// Says, once for the run, what every unit's stage holds: the names its
-  /// release would claim first, where local archives are, and whether each
-  /// stage was built now or was already there.
-  void _sayStaged(List<UnitRun> staged) {
-    _sayStageClaims(
-      [for (final run in staged) ...run.read.claims],
-      [
-        for (final run in staged)
-          if (run.read.targets.isNotEmpty)
-            if (run.identity case final signing? when signing.first) signing,
-      ],
-    );
-    for (final run in staged) {
-      final UnitSnapshot(:unit, :targets, :stage) = run.read;
-      if (targets.isNotEmpty) continue;
-      if (unit.binaryProject case final project?) {
-        final archives =
-            '${stage!.relativePath}/'
-            '${ReleaseAssets.producerRoot(project)}/archives';
-        output.blank();
-        output.line(
-          'Archives',
-          note: staged.length == 1
-              ? archives
-              : '${unit.name} ${unit.version} · $archives',
-          role: VisualRole.secondary,
-          noteRole: VisualRole.secondary,
-        );
-      }
-    }
-    String names(Iterable<UnitRun> runs) => _series([
-      for (final run in runs) '${run.read.unit.name} ${run.read.unit.version}',
-    ]);
-    final built = staged.where((run) => !run.read.stageReusable).toList();
-    final reused = staged.where((run) => run.read.stageReusable).toList();
-    output.blank();
-    output.line(
-      '${[if (built.isNotEmpty) '${names(built)} staged successfully', if (reused.isNotEmpty) '${names(reused)} ${reused.length == 1 ? 'is' : 'are'} already staged and verified'].join('; ')}.',
-      mark: Mark.done,
-      strong: true,
-    );
-  }
-
-  /// Says, once for the run, the command that publishes what [staged]
-  /// holds: the unit's own `rk release`, unless several units were staged or
-  /// the unit releases after a sibling — then the repository's, which
-  /// publishes them in order.
-  void _sayReadyToPublish(List<UnitSnapshot> staged) {
-    final command = staged.length == 1 && !staged.single.releasesAfterSibling
-        ? 'rk release ${staged.single.unit.name}'
-        : 'rk release';
-    // Only the tag a release pushes needs a commit origin can fetch. Until
-    // origin has it, the release would refuse (RK-GIT-003), so that comes
-    // first, and nothing is offered that would refuse.
-    final unpushed =
-        staged.any((read) => read.unit.publish.contains(PublishTarget.gitTag))
-        ? git.unpushedProblem()
-        : null;
-    output.blank();
-    if (unpushed != null) {
-      output.warning(unpushed, depth: 1);
-      output.line(
-        'Ready to publish once origin has this commit: $command',
-        depth: 1,
-        role: VisualRole.operatorAction,
-      );
-      return;
-    }
-    output.report.next(command);
-    output.line(
-      'Ready to publish: $command',
-      depth: 1,
-      role: VisualRole.operatorAction,
-    );
-  }
-
   /// Refuses what this machine cannot finish, before any work rather than at
   /// the last step.
-  Diagnostic? _refuseIfUnfinishable(ResolvedUnit unit) {
+  Future<Diagnostic?> _refuseIfUnfinishable(ResolvedUnit unit) async {
     if (!unit.shipsBinaries) return null;
 
     // The same capabilities the chain will build with — a second detect()
@@ -714,7 +648,14 @@ class ReleaseCommand {
     // list and parsed it back apart two lines later carried an arm for a
     // shape its own encoder could not produce.
     final byReason = <String, List<String>>{};
+    final envImage = _refreshEnvironment()['RK_DART_BUILD_IMAGE'];
     for (final project in unit.projects) {
+      final hasHooks = projectUsesDartBuildHooks(
+        project,
+        tree,
+        resolution: resolution,
+        workspaceRoot: git.root,
+      );
       for (final platform in project.binaryPlatforms) {
         final resolved = capabilities.resolve(platform);
         if (!resolved.canProduce) {
@@ -724,6 +665,69 @@ class ReleaseCommand {
                 () => [],
               )
               .add(platform);
+          continue;
+        }
+        if (hasHooks &&
+            platform == capabilities.hostPlatform &&
+            platform.startsWith('macos-') &&
+            tools is SystemTools) {
+          final env = _refreshEnvironment();
+          final compiler = DartSdk.ambient().executable;
+          final probe = await probeLocalNativeBuildHelper(
+            tools: tools,
+            compiler: compiler,
+            helper: env['RK_DART_BUILD_TOOL'],
+            separateAot: true,
+            hasDefines: project.dartDefines.isNotEmpty,
+            workingDirectory: git.root,
+            environment: env,
+          );
+          if (!probe.ready) {
+            byReason
+                .putIfAbsent(
+                  '${probe.detail ?? 'native build helper is not ready'} — '
+                  '${probe.remedy ?? 'install rk-dart-build and matching Dart SDK'}',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
+        }
+        if (hasHooks &&
+            platform.startsWith('linux-') &&
+            platform != capabilities.hostPlatform) {
+          final runtime = await capabilities.containerRuntime();
+          if (runtime == null) {
+            byReason
+                .putIfAbsent(
+                  'native hooks need Docker or Podman running on this host — '
+                  'start Docker Desktop (or podman) and re-run',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
+          if (envImage != null && envImage.isNotEmpty) {
+            final tag = expandLinuxBuildImage(envImage, platform);
+            final present = await tools.run(runtime, [
+              'image',
+              'inspect',
+              '--format',
+              '{{.Id}}',
+              tag,
+            ]);
+            if (!present.ok) {
+              byReason
+                  .putIfAbsent(
+                    'RK_DART_BUILD_IMAGE "$tag" is not built locally — build '
+                    'or pull it, unset RK_DART_BUILD_IMAGE to use rk\'s '
+                    'built-in Linux image, or declare binary.linux_dockerfile '
+                    'in release.toml',
+                    () => [],
+                  )
+                  .add(platform);
+            }
+          }
         }
       }
     }
@@ -747,12 +751,6 @@ class ReleaseCommand {
   void _validate(ResolvedUnit unit, Diagnostics problems) {
     // A stage is named by its commit, so every unit needs a clean one.
     if (git.stagingProblem() case final problem?) problems.report(problem);
-    // Staging is private: only the tag a release pushes needs a commit
-    // origin can fetch.
-    if (!stageOnly && unit.publish.contains(PublishTarget.gitTag)) {
-      final unpushed = git.unpushedProblem();
-      if (unpushed != null) problems.report(unpushed);
-    }
     for (final project in unit.projects) {
       Changelog.check(
         changelog: project.changelog,
@@ -763,57 +761,4 @@ class ReleaseCommand {
       );
     }
   }
-
-  /// Shows irreversible first-claim facts beside the completed private
-  /// stages: every unit's, under one heading.
-  void _sayStageClaims(
-    List<TargetClaim> claims,
-    List<MacIdentity> firstSignings,
-  ) {
-    if (claims.isEmpty && firstSignings.isEmpty) return;
-    output.blank();
-    // Tense matters: at staging nothing public has happened yet, so saying
-    // these *are* permanent would be false a moment before it is true.
-    output.line(
-      'First release · permanent once published',
-      depth: 1,
-      state: RuntimeState.attention,
-      strong: true,
-    );
-    for (final claim in claims) {
-      output.line(
-        '${claim.registrar} package',
-        note: claim.name,
-        depth: 2,
-        labelWidth: 26,
-        noteRole: VisualRole.secondary,
-      );
-    }
-    for (final firstSigning in firstSignings) {
-      output.line(
-        'macOS code identifier',
-        note: firstSigning.codeId,
-        depth: 2,
-        labelWidth: 26,
-        noteRole: VisualRole.secondary,
-      );
-      output.line(
-        'Apple team',
-        note: _shortCertificate(firstSigning.certificate),
-        depth: 2,
-        labelWidth: 26,
-        noteRole: VisualRole.secondary,
-      );
-    }
-  }
-
-  /// Every Developer ID certificate begins the same way; what varies is the
-  /// team it names.
-  static String _shortCertificate(String certificate) =>
-      certificate.replaceFirst('Developer ID Application: ', '');
 }
-
-/// "a", "a and b", "a, b and c": several names in one sentence.
-String _series(List<String> names) => names.length <= 2
-    ? names.join(' and ')
-    : '${names.sublist(0, names.length - 1).join(', ')} and ${names.last}';

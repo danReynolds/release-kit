@@ -70,7 +70,15 @@ class UsePicker extends Notifier {
   ) {
     final queued = _queue[(state.project.name, source)];
     if (queued == null) return null;
-    return queued.$1 == _active ? _wording(queued.$1).status : 'Queued';
+    if (queued.$1 != _active) return 'Queued';
+    if (source == InstallationSource.local &&
+        queued.$1.action == InstallationAction.use &&
+        (message.startsWith('Compiling') ||
+            message.startsWith('Preparing') ||
+            message.startsWith('Installing'))) {
+      return 'Building…';
+    }
+    return _wording(queued.$1).status;
   }
 
   /// What an operation is called on its row and in the footer while it runs,
@@ -182,6 +190,13 @@ class UsePicker extends Notifier {
       (source == InstallationSource.local ||
           state.sources[source]!.installation != null);
 
+  bool isLocalLive(ProjectInstallations state) {
+    final installation = state.sources[InstallationSource.local]?.installation;
+    return installation != null &&
+        installation.checkout == null &&
+        installation.location == state.project.directory;
+  }
+
   Future<void> choose(
     ProjectInstallations state,
     InstallationSource source,
@@ -189,6 +204,31 @@ class UsePicker extends Notifier {
     if (canUse(state, source)) {
       await _run(Operation(state.project, source, InstallationAction.use));
     }
+  }
+
+  Future<void> toggleLocalLive(ProjectInstallations state) async {
+    if (!canUse(state, InstallationSource.local)) return;
+    await _run(
+      Operation(
+        state.project,
+        InstallationSource.local,
+        InstallationAction.use,
+        live: !isLocalLive(state),
+      ),
+    );
+  }
+
+  Future<void> rebuildLocal(ProjectInstallations state) async {
+    if (!canUse(state, InstallationSource.local)) return;
+    await _run(
+      Operation(
+        state.project,
+        InstallationSource.local,
+        InstallationAction.use,
+        live: false,
+        forceRebuild: true,
+      ),
+    );
   }
 
   Future<void> download(
@@ -469,6 +509,8 @@ class _UseScreenState extends State<UseScreen> {
                 ? 'Other checkout'
                 : installation?.checkout != null
                 ? '${installation!.version} compiled'
+                : installation != null
+                ? '${installation.version} live'
                 : 'This checkout')
           : installation?.version ??
                 (inspection.problem == null ? 'Not installed' : 'Unavailable'),
@@ -531,6 +573,22 @@ class _UseScreenState extends State<UseScreen> {
     if (state != null) model.requestRemoval(state, key.$2);
   }
 
+  ProjectInstallations? _focusedLocalState() {
+    final key = _focused?.$1;
+    if (key == null || key.$2 != InstallationSource.local) return null;
+    return model.states.where((s) => s.project.name == key.$1).firstOrNull;
+  }
+
+  void _toggleFocusedLive() {
+    final state = _focusedLocalState();
+    if (state != null) unawaited(model.toggleLocalLive(state));
+  }
+
+  void _rebuildFocusedLocal() {
+    final state = _focusedLocalState();
+    if (state != null) unawaited(model.rebuildLocal(state));
+  }
+
   _ActionKey? get _current =>
       _actions.entries.where((entry) => entry.value.hasFocus).firstOrNull?.key;
 
@@ -578,6 +636,8 @@ class _UseScreenState extends State<UseScreen> {
     KeyBinding(KeySequence.right, onTrigger: (_) => _moveAction(1)),
     KeyBinding(KeySequence.u, onTrigger: (_) => _removeFocused()),
     KeyBinding(KeySequence.r, onTrigger: (_) => model.checkAll()),
+    KeyBinding(KeySequence.l, onTrigger: (_) => _toggleFocusedLive()),
+    KeyBinding(KeySequence.b, onTrigger: (_) => _rebuildFocusedLocal()),
   ];
 
   /// A row's action button. Focus is keyed by the kind of action: when Use
@@ -683,7 +743,14 @@ class _UseScreenState extends State<UseScreen> {
             : model.available[_focused?.$1]?.error ?? '',
         failed: model.failed,
         positive: model.outcomes.isNotEmpty && !model.failed && !model.busy,
-        hint: '↑↓ source · ←→ action · Tab move · Enter activate',
+        hint: switch (_focusedLocalState()) {
+          final localState?
+              when model.canUse(localState, InstallationSource.local) =>
+            '↑↓ source · ←→ action · l ${model.isLocalLive(localState) ? 'Compiled' : 'Live'}'
+                '${localState.sources[InstallationSource.local]?.installation != null ? ' · b Rebuild' : ''}'
+                ' · Enter activate',
+          _ => '↑↓ source · ←→ action · Tab move · Enter activate',
+        },
         actions: [
           for (final state in model.states)
             if (_focused?.$1.$1 == state.project.name &&

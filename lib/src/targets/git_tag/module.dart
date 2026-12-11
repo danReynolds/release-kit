@@ -206,6 +206,23 @@ final class GitTagTargetModule extends TargetModule {
   }
 
   @override
+  Future<TargetReadiness> ready(
+    TargetReadinessContext context,
+    ResolvedUnit unit, {
+    required bool signIn,
+  }) async {
+    final git = context.git;
+    final tag = unit.tag;
+    if (tag != null &&
+        !git.hasTag(tag) &&
+        git.tagSigningRequested &&
+        !git.signingConfigured) {
+      return TargetReadiness.refused(missingSigningKeyProblem(unit));
+    }
+    return const TargetReadiness();
+  }
+
+  @override
   Future<TargetActOutcome> publish(
     TargetReleaseContext context,
     ResolvedUnit unit,

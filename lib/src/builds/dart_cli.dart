@@ -20,6 +20,9 @@ class DartCliBuilder {
     this.compilerExecutable = 'dart',
     this.nativeBuildTool,
     this.nativeBuildImage,
+    this.nativeBuildDockerfile,
+    this.projectName,
+    this.linuxPubCacheDir,
   });
 
   final Tools tools;
@@ -29,6 +32,9 @@ class DartCliBuilder {
   final String compilerExecutable;
   final String? nativeBuildTool;
   final String? nativeBuildImage;
+  final String? nativeBuildDockerfile;
+  final String? projectName;
+  final String? linuxPubCacheDir;
 
   /// Compiles [entryPoint] for [platform], writing to [output].
   Future<BuildOutcome> build({
@@ -39,6 +45,7 @@ class DartCliBuilder {
     String? repositoryRoot,
     required String expectedVersion,
     Map<String, String> defines = const {},
+    bool? knownNativeHooks,
     void Function(DartBuildEvent event)? onProgress,
   }) async {
     // The caller refuses an unproducible platform with a diagnostic before
@@ -46,8 +53,35 @@ class DartCliBuilder {
     final capability = capabilities.resolve(platform);
     final sourceRoot = repositoryRoot ?? workingDirectory;
     final locked = dartBuildIsLocked(workingDirectory, sourceRoot);
-    if (dartBuildFile(workingDirectory, sourceRoot, 'pubspec.yaml') != null) {
-      final resolved = await tools.run(compilerExecutable, [
+    final skipHostPubGet =
+        knownNativeHooks == true &&
+        platform != capabilities.hostPlatform &&
+        platform.startsWith('linux-');
+    String effectiveCompiler = compilerExecutable;
+    String? effectiveHelper =
+        nativeBuildTool ?? Platform.environment['RK_DART_BUILD_TOOL'];
+    if (knownNativeHooks == true &&
+        platform == capabilities.hostPlatform &&
+        (platform.startsWith('macos-') || defines.isNotEmpty)) {
+      final resolvedCompiler = compilerExecutable == 'dart'
+          ? DartSdk.ambient().executable
+          : compilerExecutable;
+      final probe = await probeLocalNativeBuildHelper(
+        tools: tools,
+        compiler: resolvedCompiler,
+        helper: effectiveHelper,
+        separateAot: platform.startsWith('macos-'),
+        hasDefines: defines.isNotEmpty,
+        workingDirectory: workingDirectory,
+      );
+      if (probe.ready && probe.compiler != null) {
+        effectiveCompiler = probe.compiler!;
+        effectiveHelper = probe.helper;
+      }
+    }
+    if (!skipHostPubGet &&
+        dartBuildFile(workingDirectory, sourceRoot, 'pubspec.yaml') != null) {
+      final resolved = await tools.run(effectiveCompiler, [
         'pub',
         'get',
         if (locked) '--enforce-lockfile',
@@ -59,7 +93,8 @@ class DartCliBuilder {
         );
       }
     }
-    if (hasDartBuildHooks(workingDirectory, sourceRoot)) {
+    if (knownNativeHooks == true ||
+        hasDartBuildHooks(workingDirectory, sourceRoot)) {
       return _buildNative(
         platform: platform,
         entryPoint: entryPoint,
@@ -69,6 +104,8 @@ class DartCliBuilder {
         expectedVersion: expectedVersion,
         defines: defines,
         locked: locked,
+        compilerOverride: effectiveCompiler,
+        helperOverride: effectiveHelper,
         onProgress: onProgress,
       );
     }
@@ -124,7 +161,7 @@ class DartCliBuilder {
         );
       }
       try {
-        final assembled = await _assembleBundle(artifact, root);
+        final assembled = await _assembleBundle(platform, artifact, root);
         if (assembled != null) return assembled;
       } on FileSystemException catch (error) {
         return BuildOutcome.failed(
@@ -147,6 +184,7 @@ class DartCliBuilder {
     String expectedVersion,
     void Function(DartBuildEvent)? onProgress, {
     String? image,
+    String? imageId,
   }) async {
     final capability = capabilities.resolve(platform);
     final output = '$root/${artifact.entryPoint}';
@@ -163,6 +201,8 @@ class DartCliBuilder {
         output,
         unproven: capability.reason ?? noContainerRuntime,
         artifact: artifact,
+        buildImage: image,
+        buildImageId: imageId,
       );
     }
 
@@ -177,7 +217,12 @@ class DartCliBuilder {
     );
     if (smoke != null) return smoke;
 
-    return BuildOutcome.built(output, artifact: artifact);
+    return BuildOutcome.built(
+      output,
+      artifact: artifact,
+      buildImage: image,
+      buildImageId: imageId,
+    );
   }
 
   Future<BuildOutcome> _buildNative({
@@ -189,19 +234,51 @@ class DartCliBuilder {
     required String expectedVersion,
     required Map<String, String> defines,
     required bool locked,
+    String? compilerOverride,
+    String? helperOverride,
     void Function(DartBuildEvent)? onProgress,
   }) async {
     final scratch = Directory.systemTemp.createTempSync('rk-native-build-');
     try {
-      final compiler = compilerExecutable == 'dart'
+      final chosenCompiler = compilerOverride ?? compilerExecutable;
+      final compiler = chosenCompiler == 'dart'
           ? DartSdk.ambient().executable
-          : compilerExecutable;
-      final image =
-          (nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'])
-              ?.replaceAll(
-                '{arch}',
-                platform.endsWith('-x64') ? 'amd64' : 'arm64',
-              );
+          : chosenCompiler;
+      String? image;
+      String? imageId;
+      var usedDefaultImage = false;
+      if (platform != capabilities.hostPlatform &&
+          platform.startsWith('linux-')) {
+        final runtime = await capabilities.containerRuntime();
+        if (runtime != null) {
+          final resolved = await ensureLinuxBuildImage(
+            tools: tools,
+            runtime: runtime,
+            platform: platform,
+            repositoryRoot: repositoryRoot,
+            projectName: projectName ?? _fileNameOf(output),
+            envImage:
+                nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'],
+            dockerfile: nativeBuildDockerfile,
+            onBuildImage: () => onProgress?.call(DartBuildEvent.preparingImage),
+          );
+          if (resolved.problem != null) {
+            return BuildOutcome.failed(
+              resolved.problem!,
+              transcript: resolved.transcript,
+            );
+          }
+          image = resolved.image;
+          imageId = resolved.imageId;
+          usedDefaultImage = resolved.isDefault;
+        }
+      } else {
+        final configured =
+            nativeBuildImage ?? Platform.environment['RK_DART_BUILD_IMAGE'];
+        if (configured != null && configured.isNotEmpty) {
+          image = expandLinuxBuildImage(configured, platform);
+        }
+      }
       final result = await buildDartNative(
         tools: tools,
         capabilities: capabilities,
@@ -213,8 +290,12 @@ class DartCliBuilder {
         output: '${scratch.path}/build',
         defines: defines,
         locked: locked,
-        helper: nativeBuildTool ?? Platform.environment['RK_DART_BUILD_TOOL'],
+        helper:
+            helperOverride ??
+            nativeBuildTool ??
+            Platform.environment['RK_DART_BUILD_TOOL'],
         image: image,
+        pubCacheDir: linuxPubCacheDir,
       );
       if (result is NativeHelperUnready) {
         return BuildOutcome.failed(
@@ -223,8 +304,13 @@ class DartCliBuilder {
         );
       }
       if (!result.ok) {
+        final hint = usedDefaultImage
+            ? '\nIf your native hooks need extra Linux system libraries, '
+                  'declare binary.linux_dockerfile in release.toml (or set '
+                  'RK_DART_BUILD_IMAGE).'
+            : '';
         return BuildOutcome.failed(
-          result.summary,
+          '${result.summary}$hint',
           transcript: result.transcript,
         );
       }
@@ -233,10 +319,25 @@ class DartCliBuilder {
       final sourceName = _fileNameOf(
         entryPoint,
       ).replaceFirst(RegExp(r'\.dart$'), '');
+      final targetName = _fileNameOf(output);
       final sourceEntry = 'bin/$sourceName${macos ? '.aot' : ''}';
-      final libraries = dartNativeLibraries(bundle, sourceEntry);
+      final rawLibraries = dartNativeLibraries(bundle, sourceEntry);
+      // Dart 3.14+ Linux `dart build cli` emits `lib/libdartaot<entry>.so`
+      // resolved from the invoked executable's basename. When the shipped
+      // command name differs from the entrypoint file name, rename the AOT
+      // shared library to match the command name.
+      final aotLibSource = 'libdartaot$sourceName.so';
+      final aotLibTarget = 'libdartaot$targetName.so';
+      final renameAotLib =
+          !macos &&
+          sourceName != targetName &&
+          rawLibraries.contains(aotLibSource);
+      final libraries = [
+        for (final name in rawLibraries)
+          renameAotLib && name == aotLibSource ? aotLibTarget : name,
+      ]..sort();
       final artifact = BinaryArtifact.nativeBundle(
-        _fileNameOf(output),
+        targetName,
         macos: macos,
         libraries: libraries,
       );
@@ -247,10 +348,13 @@ class DartCliBuilder {
       }
 
       copy(sourceEntry, macos ? artifact.module : artifact.entryPoint);
-      for (final name in libraries) {
+      for (final name in rawLibraries) {
+        final destName = renameAotLib && name == aotLibSource
+            ? aotLibTarget
+            : name;
         copy(
           'lib/$name',
-          macos ? 'lib/${artifact.command}/lib/$name' : 'lib/$name',
+          macos ? 'lib/${artifact.command}/lib/$destName' : 'lib/$destName',
         );
       }
       if (macos) {
@@ -265,7 +369,29 @@ class DartCliBuilder {
             transcript: named.transcript,
           );
         }
-        final assembled = await _assembleBundle(artifact, root);
+        // Normalize hook-built dylib install names to @rpath/ so Homebrew's
+        // preserve_rpath never rewrites and ad-hoc re-signs them (which would
+        // invalidate the runtime's library-constraint cdhash pins).
+        for (final name in libraries) {
+          if (!name.endsWith('.dylib')) continue;
+          final libNamed = await tools.run('/usr/bin/install_name_tool', [
+            '-id',
+            '@rpath/$name',
+            '$root/lib/${artifact.command}/lib/$name',
+          ]);
+          if (!libNamed.ok) {
+            return BuildOutcome.failed(
+              libNamed.summary,
+              transcript: libNamed.transcript,
+            );
+          }
+        }
+        final assembled = await _assembleBundle(
+          platform,
+          artifact,
+          root,
+          compilerOverride: compiler,
+        );
         if (assembled != null) return assembled;
       } else {
         File(
@@ -279,6 +405,7 @@ class DartCliBuilder {
         expectedVersion,
         onProgress,
         image: image,
+        imageId: imageId,
       );
     } on FileSystemException catch (error) {
       return BuildOutcome.failed(
@@ -294,12 +421,15 @@ class DartCliBuilder {
   }
 
   Future<BuildOutcome?> _assembleBundle(
+    String platform,
     BinaryArtifact artifact,
-    String root,
-  ) async {
-    final compiler = compilerExecutable == 'dart'
+    String root, {
+    String? compilerOverride,
+  }) async {
+    final chosen = compilerOverride ?? compilerExecutable;
+    final compiler = chosen == 'dart'
         ? DartSdk.ambient().executable
-        : File(compilerExecutable).absolute.path;
+        : File(chosen).absolute.path;
     // A copy keeps the runtime's executable mode; the archive records every
     // file's mode from the layout.
     File(
@@ -340,8 +470,14 @@ class DartCliBuilder {
           modulePath: artifact.module,
         ),
       );
-      // Xcode's clang shim finds the SDK itself.
+      // Xcode's clang shim finds the SDK itself. Pin architecture and a
+      // minimum macOS deployment target no newer than dartaotruntime so the
+      // launcher runs on older macOS releases regardless of build host OS.
+      final arch = platform == 'macos-x64' ? 'x86_64' : 'arm64';
       final launcher = await tools.run('/usr/bin/clang', [
+        '-arch',
+        arch,
+        '-mmacosx-version-min=12.0',
         '-O2',
         '-Wall',
         '-Werror',
@@ -388,6 +524,10 @@ class DartCliBuilder {
       result = await tools.run(runtime, [
         'run',
         '--rm',
+        '--network=none',
+        '--read-only',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
         '--platform',
         'linux/${target.arch == 'x64' ? 'amd64' : 'arm64'}',
         '-v',
@@ -434,7 +574,7 @@ class DartCliBuilder {
   }
 }
 
-enum DartBuildEvent { testing }
+enum DartBuildEvent { preparingImage, testing }
 
 class BuildOutcome {
   const BuildOutcome._(
@@ -443,19 +583,32 @@ class BuildOutcome {
     this.unproven,
     this.transcript,
     this.artifact,
+    this.buildImage,
+    this.buildImageId,
   });
 
   const BuildOutcome.built(
     String path, {
     String? unproven,
     BinaryArtifact? artifact,
-  }) : this._(path, null, unproven: unproven, artifact: artifact);
+    String? buildImage,
+    String? buildImageId,
+  }) : this._(
+         path,
+         null,
+         unproven: unproven,
+         artifact: artifact,
+         buildImage: buildImage,
+         buildImageId: buildImageId,
+       );
   const BuildOutcome.failed(String problem, {String? transcript})
     : this._(null, problem, transcript: transcript);
 
   final String? path;
   final String? problem;
   final BinaryArtifact? artifact;
+  final String? buildImage;
+  final String? buildImageId;
 
   /// The whole of what the tool said, carried to whoever reports this.
   ///

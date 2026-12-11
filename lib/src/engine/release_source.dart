@@ -177,6 +177,7 @@ final class Manifests {
         for (final unit in config.units)
           for (final project in unit.projects) ...[
             project.path,
+            if (project.linuxDockerfile case final dockerfile?) dockerfile,
             for (final name in [
               'pubspec.yaml',
               'Cargo.toml',

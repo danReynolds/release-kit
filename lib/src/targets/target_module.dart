@@ -44,6 +44,10 @@ abstract base class TargetModule {
   Future<Produced> prepare(StageRun run, Work work) =>
       throw StateError('${target.configName} contributes no stage work');
 
+  /// Whether [ready] with `signIn: true` acquires or verifies a native session
+  /// before any public target acts.
+  bool get needsSignIn => false;
+
   /// Whether this host can publish to the target: the ambient checks before
   /// staging, and with [signIn], the native session, once per run after the
   /// yes. A target with credentials of its own must override this.

@@ -74,6 +74,7 @@ class ProjectConfig {
     required this.publish,
     required this.binaryPlatforms,
     this.dartDefinesFromPubspec = const [],
+    this.linuxDockerfile,
     this.build = const [],
     this.assets = const [],
     required this.location,
@@ -89,6 +90,11 @@ class ProjectConfig {
 
   /// Native manifest fields to project into Dart compile-time environment.
   final List<String> dartDefinesFromPubspec;
+
+  /// Optional repository-relative Dockerfile for Linux native-hook builds that
+  /// require extra OS libraries beyond rk's built-in Linux Dart+C image.
+  /// Overridden by `RK_DART_BUILD_IMAGE` when set in the environment.
+  final String? linuxDockerfile;
 
   /// The project's own command that builds its release assets: the program
   /// and its arguments, where `{out}` names the directory it writes to.
@@ -180,6 +186,12 @@ final _projectSettings = [
     sameAs: _itself,
   ),
   const _Setting(
+    'binary.linux_dockerfile',
+    _Shape.text,
+    'binary.linux_dockerfile = "tool/linux_release.Dockerfile"',
+    check: _staysInside,
+  ),
+  const _Setting(
     'assets.build',
     _Shape.texts,
     'assets.build = ["tool/build.sh", "{out}"], run from the project\'s '
@@ -228,6 +240,7 @@ const _rowSettings = {
   'path',
   'binary.platforms',
   'binary.defines_from_pubspec',
+  'binary.linux_dockerfile',
   'assets.build',
   'assets.files',
   'homebrew.tap',
@@ -443,11 +456,16 @@ class _Reader {
   ) {
     List<String> texts(String key) =>
         List.unmodifiable(table[key] as List<String>? ?? const <String>[]);
+    final rawDockerfile = table['binary.linux_dockerfile'] as String?;
+    final linuxDockerfile = rawDockerfile == null
+        ? null
+        : _canonical(rawDockerfile);
     final project = ProjectConfig(
       path: _canonical(table['path'] as String? ?? '.'),
       publish: Set.unmodifiable(publish),
       binaryPlatforms: texts('binary.platforms'),
       dartDefinesFromPubspec: texts('binary.defines_from_pubspec'),
+      linuxDockerfile: linuxDockerfile,
       build: texts('assets.build'),
       assets: texts('assets.files'),
       location: location,
@@ -459,6 +477,16 @@ class _Reader {
             'binary.platforms',
         'the fields are compiled into its binaries: add binary.platforms, '
             'or remove binary.defines_from_pubspec',
+      );
+      return null;
+    }
+    if (linuxDockerfile != null && !project.wantsBinaries) {
+      _rule(
+        table.locationOf('binary.linux_dockerfile'),
+        'a project of "$unit" declares binary.linux_dockerfile without '
+            'binary.platforms',
+        'add Linux targets to binary.platforms, or remove '
+            'binary.linux_dockerfile',
       );
       return null;
     }

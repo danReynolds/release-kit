@@ -247,6 +247,20 @@ class Resolution {
       return null;
     }
 
+    if (declared.linuxDockerfile case final dockerfile?) {
+      if (dockerfile == '.' || manifests.text(dockerfile) == null) {
+        diagnostics.add(
+          'RK-RES-001',
+          'no Dockerfile at "$dockerfile"',
+          source: declared.location,
+          remedy:
+              'commit "$dockerfile" in the repository, or update '
+              'binary.linux_dockerfile in release.toml',
+        );
+        return null;
+      }
+    }
+
     final escaping = <String>[];
     pubspec.dependencies.forEach((name, dependency) {
       if (dependency.escapesRepository) {
@@ -543,6 +557,7 @@ class ResolvedProject {
   Version get version => pubspec.version!;
   Set<PublishTarget> get publish => config.publish;
   List<String> get binaryPlatforms => config.binaryPlatforms;
+  String? get linuxDockerfile => config.linuxDockerfile;
 
   /// The command that builds this project's release assets; empty when the
   /// project declares none.
