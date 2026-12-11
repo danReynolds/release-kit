@@ -194,8 +194,29 @@ class LocalInstallationProvider implements InstallationProvider {
         final relative = '$name/bundle/bin/$name';
         if (native) {
           final capabilities = HostCapabilities.detect();
-          final compiler = DartSdk.resolveExecutable(dartExecutable!);
-          final helper = Platform.environment['RK_DART_BUILD_TOOL'];
+          var compiler = DartSdk.resolveExecutable(dartExecutable!);
+          var helper = Platform.environment['RK_DART_BUILD_TOOL'];
+          if (defines.isNotEmpty) {
+            final probe = await probeLocalNativeBuildHelper(
+              tools: tools,
+              compiler: compiler,
+              helper: helper,
+              separateAot: false,
+              hasDefines: true,
+              workingDirectory: project.directory,
+            );
+            if (probe.ready && probe.compiler != null) {
+              compiler = probe.compiler!;
+              helper = probe.helper;
+              if (compiler != DartSdk.resolveExecutable(dartExecutable!)) {
+                await checked(tools, compiler, [
+                  '--suppress-analytics',
+                  'pub',
+                  'get',
+                ], directory: project.directory);
+              }
+            }
+          }
           final result = await buildDartNative(
             tools: tools,
             capabilities: capabilities,

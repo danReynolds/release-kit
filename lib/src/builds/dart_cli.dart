@@ -57,9 +57,31 @@ class DartCliBuilder {
         knownNativeHooks == true &&
         platform != capabilities.hostPlatform &&
         platform.startsWith('linux-');
+    String effectiveCompiler = compilerExecutable;
+    String? effectiveHelper =
+        nativeBuildTool ?? Platform.environment['RK_DART_BUILD_TOOL'];
+    if (knownNativeHooks == true &&
+        platform == capabilities.hostPlatform &&
+        (platform.startsWith('macos-') || defines.isNotEmpty)) {
+      final resolvedCompiler = compilerExecutable == 'dart'
+          ? DartSdk.ambient().executable
+          : compilerExecutable;
+      final probe = await probeLocalNativeBuildHelper(
+        tools: tools,
+        compiler: resolvedCompiler,
+        helper: effectiveHelper,
+        separateAot: platform.startsWith('macos-'),
+        hasDefines: defines.isNotEmpty,
+        workingDirectory: workingDirectory,
+      );
+      if (probe.ready && probe.compiler != null) {
+        effectiveCompiler = probe.compiler!;
+        effectiveHelper = probe.helper;
+      }
+    }
     if (!skipHostPubGet &&
         dartBuildFile(workingDirectory, sourceRoot, 'pubspec.yaml') != null) {
-      final resolved = await tools.run(compilerExecutable, [
+      final resolved = await tools.run(effectiveCompiler, [
         'pub',
         'get',
         if (locked) '--enforce-lockfile',
@@ -82,6 +104,8 @@ class DartCliBuilder {
         expectedVersion: expectedVersion,
         defines: defines,
         locked: locked,
+        compilerOverride: effectiveCompiler,
+        helperOverride: effectiveHelper,
         onProgress: onProgress,
       );
     }
@@ -210,13 +234,16 @@ class DartCliBuilder {
     required String expectedVersion,
     required Map<String, String> defines,
     required bool locked,
+    String? compilerOverride,
+    String? helperOverride,
     void Function(DartBuildEvent)? onProgress,
   }) async {
     final scratch = Directory.systemTemp.createTempSync('rk-native-build-');
     try {
-      final compiler = compilerExecutable == 'dart'
+      final chosenCompiler = compilerOverride ?? compilerExecutable;
+      final compiler = chosenCompiler == 'dart'
           ? DartSdk.ambient().executable
-          : compilerExecutable;
+          : chosenCompiler;
       String? image;
       String? imageId;
       var usedDefaultImage = false;
@@ -263,7 +290,10 @@ class DartCliBuilder {
         output: '${scratch.path}/build',
         defines: defines,
         locked: locked,
-        helper: nativeBuildTool ?? Platform.environment['RK_DART_BUILD_TOOL'],
+        helper:
+            helperOverride ??
+            nativeBuildTool ??
+            Platform.environment['RK_DART_BUILD_TOOL'],
         image: image,
         pubCacheDir: linuxPubCacheDir,
       );
@@ -356,7 +386,12 @@ class DartCliBuilder {
             );
           }
         }
-        final assembled = await _assembleBundle(platform, artifact, root);
+        final assembled = await _assembleBundle(
+          platform,
+          artifact,
+          root,
+          compilerOverride: compiler,
+        );
         if (assembled != null) return assembled;
       } else {
         File(
@@ -388,11 +423,13 @@ class DartCliBuilder {
   Future<BuildOutcome?> _assembleBundle(
     String platform,
     BinaryArtifact artifact,
-    String root,
-  ) async {
-    final compiler = compilerExecutable == 'dart'
+    String root, {
+    String? compilerOverride,
+  }) async {
+    final chosen = compilerOverride ?? compilerExecutable;
+    final compiler = chosen == 'dart'
         ? DartSdk.ambient().executable
-        : File(compilerExecutable).absolute.path;
+        : File(chosen).absolute.path;
     // A copy keeps the runtime's executable mode; the archive records every
     // file's mode from the layout.
     File(

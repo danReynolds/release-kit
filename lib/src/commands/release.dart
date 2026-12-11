@@ -16,6 +16,7 @@ import '../engine/release_dependencies.dart';
 import '../engine/resolve.dart';
 import '../engine/source_tree.dart';
 import '../engine/stage.dart';
+import '../engine/stage_plan.dart';
 import '../engine/tools.dart';
 import '../engine/unit_release.dart';
 import '../engine/unit_snapshot.dart';
@@ -665,6 +666,32 @@ class ReleaseCommand {
               )
               .add(platform);
           continue;
+        }
+        if (hasHooks &&
+            platform == capabilities.hostPlatform &&
+            platform.startsWith('macos-') &&
+            tools is SystemTools) {
+          final env = _refreshEnvironment();
+          final compiler = DartSdk.ambient().executable;
+          final probe = await probeLocalNativeBuildHelper(
+            tools: tools,
+            compiler: compiler,
+            helper: env['RK_DART_BUILD_TOOL'],
+            separateAot: true,
+            hasDefines: project.dartDefines.isNotEmpty,
+            workingDirectory: git.root,
+            environment: env,
+          );
+          if (!probe.ready) {
+            byReason
+                .putIfAbsent(
+                  '${probe.detail ?? 'native build helper is not ready'} — '
+                  '${probe.remedy ?? 'install rk-dart-build and matching Dart SDK'}',
+                  () => [],
+                )
+                .add(platform);
+            continue;
+          }
         }
         if (hasHooks &&
             platform.startsWith('linux-') &&

@@ -340,6 +340,185 @@ bool dartBuildIsLocked(String directory, String repositoryRoot) {
   }
 }
 
+/// Result of probing whether this host can compile a Dart native-hook CLI
+/// that requires `--format=aot-snapshot` and/or `-D` compile-time defines.
+final class NativeBuildHelperProbe {
+  const NativeBuildHelperProbe({
+    required this.ready,
+    this.compiler,
+    this.helper,
+    this.detail,
+    this.remedy,
+  });
+
+  final bool ready;
+
+  /// Paired Dart SDK `bin/dart` executable to use for `pub get`, compilation,
+  /// and bundling `dartaotruntime`.
+  final String? compiler;
+
+  /// Resolved `rk-dart-build` helper path when the stock SDK lacks required
+  /// flags; null when the stock SDK supports them natively.
+  final String? helper;
+  final String? detail;
+  final String? remedy;
+}
+
+/// Probes whether [compiler] (or a paired `rk-dart-build` + Dart SDK) can
+/// build a native-hook CLI on this host.
+///
+/// Resolution order:
+/// 1. Stock [compiler] natively supports the required `dart build cli` flags
+///    (when [helper] is not explicitly forced).
+/// 2. Explicit [helper] (or `rk-dart-build` on PATH) paired with [compiler].
+/// 3. Standard local install layout under `$HOME/.local/share/rk-dart-build`
+///    paired with `$HOME/.local/share/dart/*/bin/dart` (when [helper] was not
+///    explicitly forced).
+Future<NativeBuildHelperProbe> probeLocalNativeBuildHelper({
+  required Tools tools,
+  required String compiler,
+  String? helper,
+  required bool separateAot,
+  required bool hasDefines,
+  String? workingDirectory,
+  Map<String, String>? environment,
+}) async {
+  final env = environment ?? Platform.environment;
+  var needsHelper = helper != null;
+  if (!needsHelper && (separateAot || hasDefines)) {
+    try {
+      final help = await tools.run(compiler, const [
+        'build',
+        'cli',
+        '--help',
+      ], workingDirectory: workingDirectory);
+      needsHelper =
+          !help.ok ||
+          (separateAot && !help.stdout.contains('--format')) ||
+          (hasDefines && !help.stdout.contains('--define'));
+    } on ProcessException {
+      needsHelper = true;
+    }
+  }
+  if (!needsHelper) {
+    return NativeBuildHelperProbe(
+      ready: true,
+      compiler: compiler,
+      detail: 'native Dart SDK',
+    );
+  }
+
+  final sdkRoot = File(compiler).absolute.parent.parent.path;
+  final primaryHelper = helper ?? 'rk-dart-build';
+  if (await _helperAcceptsSdk(
+    tools,
+    primaryHelper,
+    sdkRoot,
+    workingDirectory: workingDirectory,
+  )) {
+    return NativeBuildHelperProbe(
+      ready: true,
+      compiler: compiler,
+      helper: primaryHelper,
+      detail: 'rk-dart-build',
+    );
+  }
+
+  // Only search standard user-local directories when RK_DART_BUILD_TOOL was
+  // not explicitly set to a specific helper path.
+  if (helper == null) {
+    final home = env['HOME'] ?? env['USERPROFILE'];
+    if (home != null && home.isNotEmpty) {
+      final candidates = _discoverLocalHelperPairs(home);
+      for (final pair in candidates) {
+        final pairSdk = File(pair.dart).absolute.parent.parent.path;
+        if (await _helperAcceptsSdk(
+          tools,
+          pair.helper,
+          pairSdk,
+          workingDirectory: workingDirectory,
+        )) {
+          final sdkName = File(
+            pairSdk,
+          ).uri.pathSegments.where((segment) => segment.isNotEmpty).lastOrNull;
+          return NativeBuildHelperProbe(
+            ready: true,
+            compiler: pair.dart,
+            helper: pair.helper,
+            detail: sdkName == null
+                ? 'rk-dart-build (local)'
+                : 'rk-dart-build (paired Dart $sdkName)',
+          );
+        }
+      }
+    }
+  }
+
+  return const NativeBuildHelperProbe(
+    ready: false,
+    detail: 'rk-dart-build + matching stock Dart 3.13.5 SDK not found',
+    remedy:
+        'Install stock Dart 3.13.5 under ~/.local/share/dart/3.13.5 and '
+        'rk-dart-build under ~/.local/share/rk-dart-build/ (or put both on '
+        'PATH / set RK_DART_BUILD_TOOL). Setup: '
+        'https://github.com/danReynolds/release-kit/tree/main/tool/dart_build_patch',
+  );
+}
+
+Future<bool> _helperAcceptsSdk(
+  Tools tools,
+  String helperCommand,
+  String sdkRoot, {
+  String? workingDirectory,
+}) async {
+  try {
+    final ready = await tools.run(helperCommand, [
+      sdkRoot,
+      '--help',
+    ], workingDirectory: workingDirectory);
+    return ready.ok;
+  } on ProcessException {
+    return false;
+  }
+}
+
+List<({String helper, String dart})> _discoverLocalHelperPairs(String home) {
+  final helperRoot = Directory('$home/.local/share/rk-dart-build');
+  final dartRoot = Directory('$home/.local/share/dart');
+  if (!helperRoot.existsSync() || !dartRoot.existsSync()) return const [];
+
+  final helpers = <String>[];
+  final direct = File('${helperRoot.path}/rk-dart-build');
+  if (direct.existsSync()) helpers.add(direct.path);
+  try {
+    final entries = helperRoot.listSync(followLinks: false).toList()
+      ..sort((a, b) => b.path.compareTo(a.path));
+    for (final entry in entries.whereType<Directory>()) {
+      final candidate = File('${entry.path}/rk-dart-build');
+      if (candidate.existsSync()) helpers.add(candidate.path);
+    }
+  } on FileSystemException {
+    return const [];
+  }
+
+  final darts = <String>[];
+  try {
+    final entries = dartRoot.listSync(followLinks: false).toList()
+      ..sort((a, b) => b.path.compareTo(a.path));
+    for (final entry in entries.whereType<Directory>()) {
+      final candidate = File('${entry.path}/bin/dart');
+      if (candidate.existsSync()) darts.add(candidate.path);
+    }
+  } on FileSystemException {
+    return const [];
+  }
+
+  return [
+    for (final helper in helpers)
+      for (final dart in darts) (helper: helper, dart: dart),
+  ];
+}
+
 /// Native hooks run on the target OS/architecture. A Linux container is an
 /// ordinary build environment supplied by the operator, not an RK SDK manager.
 Future<ToolResult> buildDartNative({

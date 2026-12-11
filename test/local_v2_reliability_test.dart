@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:rk/src/builds/dart_native.dart';
 import 'package:rk/src/builds/macos_identity.dart';
 import 'package:rk/src/engine/config.dart';
 import 'package:rk/src/engine/diagnostic.dart';
@@ -664,6 +665,45 @@ void main() {
           tools.calls.where((c) => c.startsWith('gh release download')),
           isEmpty,
         );
+      },
+    );
+
+    test(
+      'probeLocalNativeBuildHelper auto-discovers paired ~/.local/share helper and SDK',
+      () async {
+        final home = Directory.systemTemp.createTempSync('rk-helper-home-');
+        addTearDown(() => home.deleteSync(recursive: true));
+        final helperFile = File(
+          '${home.path}/.local/share/rk-dart-build/rk-dart-build-3.13.5/rk-dart-build',
+        )..createSync(recursive: true);
+        final dartFile = File('${home.path}/.local/share/dart/3.13.5/bin/dart')
+          ..createSync(recursive: true);
+        final pairedSdk = '${home.path}/.local/share/dart/3.13.5';
+
+        final tools = RecordingTools(
+          answers: (key) => switch (key) {
+            '/usr/bin/dart build cli --help' => ok(
+              'Usage: dart build cli\n-t, --target\n',
+            ),
+            'rk-dart-build /usr --help' => failed('not found'),
+            final k when k == '${helperFile.path} $pairedSdk --help' => ok(
+              '--format --define',
+            ),
+            _ => null,
+          },
+        );
+
+        final probe = await probeLocalNativeBuildHelper(
+          tools: tools,
+          compiler: '/usr/bin/dart',
+          separateAot: true,
+          hasDefines: true,
+          environment: {'HOME': home.path},
+        );
+        expect(probe.ready, isTrue);
+        expect(probe.compiler, dartFile.path);
+        expect(probe.helper, helperFile.path);
+        expect(probe.detail, contains('3.13.5'));
       },
     );
   });

@@ -7,6 +7,7 @@ import '../engine/git.dart';
 import '../engine/publish_target.dart';
 import '../engine/resolve.dart';
 import '../engine/source_tree.dart';
+import '../engine/stage_plan.dart';
 import '../engine/tools.dart';
 import '../output/output.dart';
 import '../targets/pub_dev/endpoint.dart';
@@ -133,6 +134,9 @@ Example: rk doctor
     if (usesMacSigning) {
       checks.add(await _checkDeveloperId());
       checks.add(await _checkNotary());
+      if (_needsMacOsNativeHelper(units)) {
+        checks.add(await _checkMacOsNativeHelper(units));
+      }
     }
     if (needsLinuxContainer.needed) {
       checks.add(
@@ -450,6 +454,66 @@ Example: rk doctor
       remedy:
           preflight.remedy ??
           'Store credentials with `xcrun notarytool store-credentials rk-notary`.',
+    );
+  }
+
+  bool _needsMacOsNativeHelper(List<ResolvedUnit> units) {
+    for (final unit in units) {
+      for (final project in unit.projects) {
+        if (!project.binaryPlatforms.any((p) => p.startsWith('macos-'))) {
+          continue;
+        }
+        if (tree case final sourceTree?) {
+          if (projectUsesDartBuildHooks(
+            project,
+            sourceTree,
+            resolution: resolution,
+            workspaceRoot: git?.root,
+          )) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<DoctorCheck> _checkMacOsNativeHelper(List<ResolvedUnit> units) async {
+    final hasDefines = units.any(
+      (unit) => unit.projects.any((project) => project.dartDefines.isNotEmpty),
+    );
+    String compiler;
+    try {
+      compiler = DartSdk.read(path: environment['PATH'] ?? '').executable;
+    } on DartSdkUnavailable {
+      return const DoctorCheck(
+        name: 'Native build helper',
+        state: DoctorCheckState.failed,
+        detail: 'dart CLI not found on PATH',
+        remedy: 'Install the Dart SDK and ensure `dart` is on PATH.',
+      );
+    }
+    final probe = await probeLocalNativeBuildHelper(
+      tools: tools,
+      compiler: compiler,
+      helper: environment['RK_DART_BUILD_TOOL'],
+      separateAot: true,
+      hasDefines: hasDefines,
+      workingDirectory: git?.root,
+      environment: environment,
+    );
+    if (probe.ready) {
+      return DoctorCheck(
+        name: 'Native build helper',
+        state: DoctorCheckState.ok,
+        detail: probe.detail ?? 'ready',
+      );
+    }
+    return DoctorCheck(
+      name: 'Native build helper',
+      state: DoctorCheckState.failed,
+      detail: probe.detail ?? 'rk-dart-build not ready',
+      remedy: probe.remedy,
     );
   }
 
