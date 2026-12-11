@@ -638,6 +638,15 @@ class ReleaseCommand {
   /// Whether nothing the snapshot read stops [read]'s unit before private
   /// work.
   bool _admit(UnitSnapshot read) {
+    if (!stageOnly &&
+        !read.released &&
+        read.remaining.any((target) => target.target == PublishTarget.gitTag)) {
+      if (git.unpushedProblem() case final unpushed?) {
+        output.problem(unpushed, unit: read.unit.name);
+        output.halt(Stop.refused);
+        return false;
+      }
+    }
     if (read.stageReadProblem case final problem?) {
       output.problem(problem, unit: read.unit.name);
       output.halt(Stop.refused);
@@ -1073,12 +1082,6 @@ class ReleaseCommand {
   void _validate(ResolvedUnit unit, Diagnostics problems) {
     // A stage is named by its commit, so every unit needs a clean one.
     if (git.stagingProblem() case final problem?) problems.report(problem);
-    // Staging is private: only the tag a release pushes needs a commit
-    // origin can fetch.
-    if (!stageOnly && unit.publish.contains(PublishTarget.gitTag)) {
-      final unpushed = git.unpushedProblem();
-      if (unpushed != null) problems.report(unpushed);
-    }
     for (final project in unit.projects) {
       Changelog.check(
         changelog: project.changelog,

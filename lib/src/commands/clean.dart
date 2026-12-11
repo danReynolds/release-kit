@@ -17,25 +17,33 @@ final class CleanCommand {
     required this.output,
     required this.yes,
     this.confirm,
+    this.staleOnly = false,
+    this.currentCommit,
   });
 
   static const usage = '''
-rk clean [--yes] [--json]
+rk clean [--stale] [--yes] [--json]
 
 Remove this repository's staged release work, after listing it and asking.
-Diagnoses in .rk/diagnosis are kept. A partly published release may need
-its exact stage to finish, so remove one only when it is no longer needed.
+Diagnoses in .rk/diagnosis and build caches in .rk/cache are kept. A partly
+published release may need its exact stage to finish, so remove one only when
+it is no longer needed.
 
+--stale   remove only stages from commits other than HEAD (keep current stages)
 -y, --yes remove the listed stages without the prompt
 --json    report what is there; removes only with --yes
 
-Example: rk clean
+Example: rk clean --stale
 ''';
 
   final Stages stages;
   final Output output;
   final bool yes;
   final Future<String?> Function(String prompt)? confirm;
+
+  /// When true, removes only stages that do not belong to [currentCommit].
+  final bool staleOnly;
+  final String? currentCommit;
 
   Future<int> run() async {
     StagesLock? lock;
@@ -48,13 +56,18 @@ Example: rk clean
         // release holds while it can make a stage recovery-critical.
         lock = stages.lock();
       }
-      final inventory = lock == null ? observed : stages.list();
+      final all = lock == null ? observed : stages.list();
+      final inventory = staleOnly
+          ? all.where((entry) => !_isCurrentCommit(entry)).toList()
+          : all;
+      final keptCurrent = all.length - inventory.length;
       final found = inventory.length;
       void record(int removed) => output.report.section(ReportSection.cleanup, {
         'root': stages.root,
         'path': '.rk/work/stages',
         'found': found,
         'removed': removed,
+        if (staleOnly) 'stale_only': true,
       });
       record(0);
       _heading();
@@ -62,32 +75,68 @@ Example: rk clean
       if (found == 0) {
         output.blank();
         output.line(
-          'no staged release work',
+          staleOnly ? 'no stale staged release work' : 'no staged release work',
           mark: Mark.satisfied,
+          note: keptCurrent > 0
+              ? 'kept $keptCurrent current ${keptCurrent == 1 ? 'stage' : 'stages'}'
+              : null,
           state: RuntimeState.satisfied,
+          noteRole: VisualRole.secondary,
         );
         return ExitCodes.ok;
       }
+
+      final entrySizes = {
+        for (final entry in inventory) entry.name: _entrySizeBytes(entry),
+      };
+      final totalStageBytes = entrySizes.values.fold<int>(0, (a, b) => a + b);
+      final cacheBytes = _directorySizeBytes(
+        Directory('${stages.root}/.rk/cache'),
+      );
 
       output.blank();
       output.line(
         'remove',
         note:
-            '$found ${found == 1 ? 'stage' : 'stages'} · '
-            '.rk/work/stages',
+            '$found ${staleOnly ? 'stale ' : ''}'
+            '${found == 1 ? 'stage' : 'stages'} '
+            '(${_formatBytes(totalStageBytes)}) · .rk/work/stages',
         depth: 1,
         labelWidth: 10,
         role: VisualRole.localWork,
         noteRole: VisualRole.secondary,
       );
       for (final entry in inventory) {
+        final size = entrySizes[entry.name]!;
         output.line(
           RegExp(r'^[0-9a-f]{64}$').hasMatch(entry.name)
               ? entry.name.substring(0, 12)
               : entry.name,
-          note: _describeEntry(entry),
+          note: '${_describeEntry(entry)} · ${_formatBytes(size)}',
           depth: 2,
           labelWidth: 16,
+          role: VisualRole.secondary,
+          noteRole: VisualRole.secondary,
+        );
+      }
+      if (keptCurrent > 0) {
+        output.line(
+          'keep',
+          note:
+              '$keptCurrent current '
+              '${keptCurrent == 1 ? 'stage' : 'stages'} · HEAD',
+          depth: 1,
+          labelWidth: 10,
+          role: VisualRole.secondary,
+          noteRole: VisualRole.secondary,
+        );
+      }
+      if (cacheBytes != null) {
+        output.line(
+          'keep',
+          note: 'build cache (${_formatBytes(cacheBytes)}) · .rk/cache',
+          depth: 1,
+          labelWidth: 10,
           role: VisualRole.secondary,
           noteRole: VisualRole.secondary,
         );
@@ -225,6 +274,70 @@ Example: rk clean
       // follows its artifact paths nor treats missing metadata as approval.
       return 'unreadable stage receipt';
     }
+  }
+
+  bool _isCurrentCommit(StageEntry entry) {
+    final head = currentCommit;
+    if (head == null || entry.type != FileSystemEntityType.directory) {
+      return false;
+    }
+    try {
+      final file = File('${stages.path}/${entry.name}/stage.json');
+      if (!file.existsSync()) return false;
+      final receipt = Receipt.parse(file.readAsStringSync());
+      return receipt.stage.id == entry.name && receipt.stage.commit == head;
+    } on Object {
+      return false;
+    }
+  }
+
+  int _entrySizeBytes(StageEntry entry) {
+    final path = '${stages.path}/${entry.name}';
+    if (entry.type == FileSystemEntityType.link) return 0;
+    if (entry.type == FileSystemEntityType.file) {
+      try {
+        return File(path).lengthSync();
+      } on Object {
+        return 0;
+      }
+    }
+    return _directorySizeBytes(Directory(path)) ?? 0;
+  }
+
+  static int? _directorySizeBytes(Directory directory) {
+    if (FileSystemEntity.typeSync(directory.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return null;
+    }
+    var total = 0;
+    try {
+      for (final entity in directory.listSync(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) {
+          try {
+            total += entity.lengthSync();
+          } on FileSystemException {
+            // Skip transient or unreadable files.
+          }
+        }
+      }
+    } on FileSystemException {
+      return null;
+    }
+    return total;
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   void _heading() {

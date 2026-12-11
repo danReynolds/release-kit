@@ -18,6 +18,7 @@ import 'dart:io';
 
 import 'package:rk/src/builds/capability.dart';
 import 'package:rk/src/commands/clean.dart';
+import 'package:rk/src/commands/doctor.dart';
 import 'package:rk/src/commands/init.dart';
 import 'package:rk/src/engine/process_guard.dart';
 import 'package:rk/src/tui/init_picker.dart' deferred as init_ui;
@@ -53,6 +54,7 @@ Release this project
   rk plan [unit]                  the release graph: each unit's steps and what they wait on
   rk target [name]                the targets this rk supports, or one in detail
   rk clean                        remove this repository's staged release work
+  rk doctor                       check local tools, credentials, and certificates
   rk help [command]               this, or one command's flags and examples
 
 Run locally
@@ -186,8 +188,9 @@ const _verbs = <String, ({String usage, Set<String> flags})>{
   'init': (usage: _initUsage, flags: {'-h', '--help', '--json', '--write'}),
   'clean': (
     usage: CleanCommand.usage,
-    flags: {'-h', '--help', '--json', '-y', '--yes'},
+    flags: {'-h', '--help', '--json', '-y', '--yes', '--stale'},
   ),
+  'doctor': (usage: DoctorCommand.usage, flags: {'-h', '--help', '--json'}),
   'target': (usage: TargetCommand.usage, flags: {'-h', '--help', '--json'}),
   'help': (usage: _usage, flags: {'-h', '--help', '--json'}),
 };
@@ -210,7 +213,7 @@ String _takes(String command) {
 
 const _commands =
     'the commands are init, status, stage, release, plan, target, clean, '
-    'use, install, uninstall and help; a unit follows one, as in '
+    'doctor, use, install, uninstall and help; a unit follows one, as in '
     'rk status [unit]';
 
 Future<void> main(List<String> args) {
@@ -317,13 +320,15 @@ Future<void> runRk(
   // had not been said, and `rk init somepkg` would configure the whole
   // repository while reading as if it had scoped itself to one unit.
   if (positional.length > 2 ||
-      ((command == 'init' || command == 'clean') && target != null)) {
+      ((command == 'init' || command == 'clean' || command == 'doctor') &&
+          target != null)) {
     return _refuse(
       output,
       Diagnostic(
         code: 'RK-CLI-007',
         message:
-            (command == 'init' || command == 'clean') && positional.length <= 2
+            (command == 'init' || command == 'clean' || command == 'doctor') &&
+                positional.length <= 2
             ? 'rk $command takes no unit — it applies to the whole '
                   'repository, and got "$target"'
             : command == 'target'
@@ -349,16 +354,20 @@ Future<void> runRk(
   int code;
   String? crash;
   StreamSubscription<ProcessSignal>? sigint;
-  try {
-    sigint = ProcessSignal.sigint.watch().listen((_) {
-      unawaited(sigint?.cancel());
-      output.close();
-      ProcessGuard.shutdown();
-      if (!json) stderr.writeln('\nInterrupted.');
-      exit(130);
-    });
-  } on Object {
-    // Signal watching is best-effort on platforms or runtimes without SIGINT.
+  // `init` runs its own raw-mode TUI with dedicated SIGINT/SIGTERM/SIGHUP
+  // handlers that restore terminal modes before exiting.
+  if (command != 'init') {
+    try {
+      sigint = ProcessSignal.sigint.watch().listen((_) {
+        unawaited(sigint?.cancel());
+        output.close();
+        ProcessGuard.shutdown();
+        if (!json) stderr.writeln('\nInterrupted.');
+        exit(130);
+      });
+    } on Object {
+      // Signal watching is best-effort on platforms or runtimes without SIGINT.
+    }
   }
   try {
     code = switch (command) {
@@ -378,8 +387,10 @@ Future<void> runRk(
       'clean' => await _clean(
         output,
         yes: flags.contains('--yes') || flags.contains('-y'),
+        staleOnly: flags.contains('--stale'),
         interactive: !json,
       ),
+      'doctor' => await _doctor(output, pubEndpoint: pubEndpoint),
       'target' => TargetCommand(output: output).run(target),
       'plan' => await _plan(output, target),
       _ => await _status(output, target, pubEndpoint: pubEndpoint),
@@ -659,18 +670,42 @@ Future<int> _init(
 Future<int> _clean(
   Output output, {
   required bool yes,
+  required bool staleOnly,
   required bool interactive,
-}) {
-  final root =
-      WorkingTree.findRoot(Directory.current.path) ??
-      Directory.current.absolute.path;
+}) async {
+  final gitRoot = WorkingTree.findRoot(Directory.current.path);
+  final root = gitRoot ?? Directory.current.absolute.path;
+  final currentCommit = staleOnly && gitRoot != null
+      ? (await GitState.read(gitRoot)).head
+      : null;
   return CleanCommand(
     stages: Stages(root),
     output: output,
     yes: yes,
+    staleOnly: staleOnly,
+    currentCommit: currentCommit,
     confirm: interactive && stdin.hasTerminal && stdout.hasTerminal
         ? (prompt) => _promptOnTerminal(output, prompt)
         : null,
+  ).run();
+}
+
+Future<int> _doctor(Output output, {required PubEndpoint pubEndpoint}) async {
+  final source = await ReleaseSource.open(Directory.current.absolute.path);
+  Resolution? resolution;
+  if (await source.readConfig() case ConfigResolved(
+    resolution: final resolved,
+  )) {
+    resolution = resolved;
+  }
+  return DoctorCommand(
+    output: output,
+    tools: const SystemTools(timeout: Duration(seconds: 15)),
+    capabilities: HostCapabilities.detect(),
+    resolution: resolution,
+    tree: resolution == null ? null : source.tree,
+    git: source.inRepository ? source.git : null,
+    pubEndpoint: pubEndpoint,
   ).run();
 }
 

@@ -131,6 +131,20 @@ class LocalInstallationProvider implements InstallationProvider {
       final staged = await _installStaged(project, progress);
       if (staged != null) return staged;
     }
+    final source = live ? null : await _buildSource(project);
+    if (!live &&
+        source != null &&
+        source.commit != null &&
+        source.dirty == false) {
+      final cached = _reusableBuild(project, commit: source.commit!);
+      if (cached != null) {
+        final short = source.commit!.length > 7
+            ? source.commit!.substring(0, 7)
+            : source.commit!;
+        progress('Reusing compiled ${project.name} ($short)…');
+        return cached;
+      }
+    }
     if (dartExecutable == null || !File(dartExecutable!).existsSync()) {
       throw const InstallationFailure('Dart is required for the local source.');
     }
@@ -141,7 +155,7 @@ class LocalInstallationProvider implements InstallationProvider {
       'get',
     ], directory: project.directory);
     if (live) return _installation(project);
-    final source = await _buildSource(project);
+    final buildSource = source!;
 
     // Build away from the selected executables. A failed rebuild must leave
     // every old command usable, including rk rebuilding itself.
@@ -204,8 +218,8 @@ class LocalInstallationProvider implements InstallationProvider {
         executables,
         LocalBuildInfo(
           builtAt: DateTime.now().toUtc(),
-          commit: source.commit,
-          dirty: source.dirty,
+          commit: buildSource.commit,
+          dirty: buildSource.dirty,
         ),
       );
       complete = true;
@@ -308,6 +322,63 @@ class LocalInstallationProvider implements InstallationProvider {
     }
   }
 
+  /// Reuses an existing compiled snapshot for [project] when the checkout is
+  /// clean at the exact same commit, version, entrypoints, defines, and Dart
+  /// SDK, avoiding redundant `pub get` and compilation when switching sources.
+  Installation? _reusableBuild(
+    ExecutableProject project, {
+    required String commit,
+  }) {
+    final expectedCommands = project.entrypoints.keys.toSet();
+    for (final installed in _builds(project)) {
+      final info = installed.build;
+      if (info == null ||
+          info.stage != null ||
+          info.commit != commit ||
+          info.dirty != false) {
+        continue;
+      }
+      if (installed.checkout != project.directory ||
+          installed.version != project.version) {
+        continue;
+      }
+      final installedCommands = installed.commands.keys.toSet();
+      if (installedCommands.length != expectedCommands.length ||
+          !installedCommands.containsAll(expectedCommands)) {
+        continue;
+      }
+      if (!installed.commands.values.every(
+        (command) => File(command.executable).existsSync(),
+      )) {
+        continue;
+      }
+      final recordFile = File('${installed.location}/build.json');
+      if (!recordFile.existsSync()) continue;
+      try {
+        final record =
+            jsonDecode(recordFile.readAsStringSync()) as Map<String, dynamic>;
+        if (record['dart_version'] != Platform.version) continue;
+        final recordedDefines = record['defines'];
+        if (recordedDefines is! Map ||
+            recordedDefines.length != project.project.dartDefines.length) {
+          continue;
+        }
+        var definesMatch = true;
+        for (final entry in project.project.dartDefines.entries) {
+          if (recordedDefines[entry.key] != entry.value) {
+            definesMatch = false;
+            break;
+          }
+        }
+        if (!definesMatch) continue;
+      } on Object {
+        continue;
+      }
+      return installed;
+    }
+    return null;
+  }
+
   Installation _completeBuild(
     ExecutableProject project,
     Directory directory,
@@ -321,6 +392,8 @@ class LocalInstallationProvider implements InstallationProvider {
         'checkout': project.directory,
         'build': info.toJson(),
         'executables': executables,
+        'defines': project.project.dartDefines,
+        'dart_version': Platform.version,
       }),
     );
     record.renameSync('${directory.path}/build.json');

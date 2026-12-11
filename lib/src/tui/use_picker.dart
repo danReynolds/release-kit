@@ -70,7 +70,15 @@ class UsePicker extends Notifier {
   ) {
     final queued = _queue[(state.project.name, source)];
     if (queued == null) return null;
-    return queued.$1 == _active ? _wording(queued.$1).status : 'Queued';
+    if (queued.$1 != _active) return 'Queued';
+    if (source == InstallationSource.local &&
+        queued.$1.action == InstallationAction.use &&
+        (message.startsWith('Compiling') ||
+            message.startsWith('Preparing') ||
+            message.startsWith('Installing'))) {
+      return 'Building…';
+    }
+    return _wording(queued.$1).status;
   }
 
   /// What an operation is called on its row and in the footer while it runs,
