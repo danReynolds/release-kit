@@ -1,9 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- `rk use --list` shows a Pub installation activated from a path or Git on
-  one line, where it printed `\x0a` in place of a line break.
+- **Zero-config Linux native-hook builds & Dockerfile escape hatch:** Standard
+  Dart native-hook projects automatically build inside rk's pinned,
+  SHA-256-verified Ubuntu 22.04 / Dart image; projects needing custom Linux
+  system libraries can declare `binary.linux_dockerfile` in `release.toml` (or
+  override with `RK_DART_BUILD_IMAGE`). Added persistent
+  `.rk/cache/linux-pub-cache`, fail-fast Docker/helper preflight (`RK-HOST-001`),
+  and Dart 3.14+ Linux native-bundle support.
+- **Partial multi-unit staging and releases:** When one unit in a monorepo is
+  already released from a different commit and siblings remain unreleased,
+  `rk stage` and `rk release` display a two-section **Already released** vs
+  **Not yet released** breakdown (with changed paths and workspace dependency
+  warnings) and offer an interactive default-No confirmation to continue with
+  only the unreleased units while staying strictly fail-closed under `--yes`,
+  `--json`, and pipes.
+- **Local release reliability:** Added `HomebrewTargetModule.ready` tap
+  write-permission preflight (`RK-BREW-004`) and automatic
+  `gh auth git-credential` injection for SSH-only Macs, macOS certificate
+  deduplication with an interactive picker on `RK-SIGN-008`/`RK-SIGN-011`,
+  automatic recovery of interrupted GitHub draft `state: "starter"` assets,
+  inline failure stderr excerpts with direct `full log:` paths, and clean
+  `SIGINT` (`Ctrl-C`) subprocess and scratch-directory cleanup.
+- **Everyday local loop:** Added `rk doctor` to check repo-specific local
+  release prerequisites, `rk clean --stale` with stage and `.rk/cache` disk
+  usage, 20x faster `rk use local` clean-commit snapshot reuse, `l` (live/compiled
+  toggle) and `b` (force rebuild) shortcuts in the `rk use` TUI, `--live` alias
+  for `--clean`, out-of-the-box `rk init` for standalone `publish_to: none` CLIs
+  plus Cargo crate notices, automatic `~/.local/share` `rk-dart-build` + Dart
+  SDK pairing, and idempotent `rk release` when `git-tag` is already published.
+- **Security & supply-chain hardening:** Bounded streaming gzip decoding in
+  `ArchiveReader.decode`, exact numeric asset-ID downloads for glob-metacharacter
+  names, hardened `--network=none --read-only` smoke containers, symlink refusal
+  on custom asset staging, macOS `@rpath/` dylib normalization with strict
+  `codesign --verify`, and `rk use --list` formatting for path/Git Pub installs.
 
 ## 0.2.2
 
