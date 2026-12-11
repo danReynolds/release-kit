@@ -71,9 +71,11 @@ Example: rk doctor
   final Map<String, String> environment;
 
   Future<int> run() async {
-    final checks = <DoctorCheck>[];
     final units = resolution?.units ?? const <ResolvedUnit>[];
     final scoped = units.isNotEmpty;
+    final heading = scoped
+        ? 'Doctor · ${tree?.description.split('/').last ?? 'repository'}'
+        : 'Doctor';
 
     final usesGitTag =
         !scoped ||
@@ -94,7 +96,7 @@ Example: rk doctor
                 (project) => project.publish.contains(PublishTarget.homebrew),
               ),
         );
-    final taps = <String>{
+    final sortedTaps = <String>{
       for (final unit in units)
         if (unit.projects.any(
           (project) => project.publish.contains(PublishTarget.homebrew),
@@ -103,7 +105,7 @@ Example: rk doctor
             explicit
           else if (git?.originUrl case final repo?)
             unit.tapFor(repo),
-    };
+    }.toList()..sort();
     final usesMacSigning =
         Platform.isMacOS &&
         (!scoped ||
@@ -114,44 +116,109 @@ Example: rk doctor
                 ),
               ),
             ));
+    final needsMacOsNativeHelper =
+        usesMacSigning && _needsMacOsNativeHelper(units);
     final needsLinuxContainer = _needsLinuxContainer(units);
 
-    if (usesGitTag) {
-      checks.add(await _checkGit());
-    }
-    if (usesPub) {
-      checks.add(await _checkPub());
-    }
-    if (usesGithub) {
-      final ghCheck = await _checkGithub();
-      checks.add(ghCheck);
-      if (ghCheck.state == DoctorCheckState.ok) {
-        for (final tap in taps.toList()..sort()) {
-          checks.add(await _checkHomebrewTap(tap));
-        }
-      }
-    }
-    if (usesMacSigning) {
-      checks.add(await _checkDeveloperId());
-      checks.add(await _checkNotary());
-      if (_needsMacOsNativeHelper(units)) {
-        checks.add(await _checkMacOsNativeHelper(units));
-      }
-    }
-    if (needsLinuxContainer.needed) {
-      checks.add(
-        await _checkContainerRuntime(required: needsLinuxContainer.required),
-      );
-    }
-    for (final dockerfile in needsLinuxContainer.dockerfiles) {
-      checks.add(_checkDockerfile(dockerfile));
+    final board = output.board(heading, delay: Duration.zero, heartbeat: true);
+    final groups = <Future<List<DoctorCheck>>>[];
+
+    Future<List<DoctorCheck>> runRow(
+      String id,
+      String label,
+      Future<DoctorCheck> Function() probe,
+    ) async {
+      final row = board.add(id, label)..begin(Activities.checking);
+      final check = await probe();
+      _settleRow(row, check);
+      return [check];
     }
 
-    output.heading(
-      scoped
-          ? 'Doctor · ${tree?.description.split('/').last ?? 'repository'}'
-          : 'Doctor',
-    );
+    late final List<DoctorCheck> checks;
+    try {
+      if (usesGitTag) {
+        groups.add(runRow('git', 'Git', _checkGit));
+      }
+      if (usesPub) {
+        groups.add(runRow('pub', 'pub.dev', _checkPub));
+      }
+      if (usesGithub) {
+        final ghRow = board.add('github', 'GitHub CLI')
+          ..begin(Activities.checking);
+        final tapRows = <(String, Row)>[
+          for (final tap in sortedTaps)
+            (
+              tap,
+              board.add(
+                'homebrew:$tap',
+                'Homebrew tap',
+                coordinate: sortedTaps.length > 1 ? tap : null,
+              )..wait('waiting on GitHub CLI'),
+            ),
+        ];
+        groups.add(() async {
+          final ghCheck = await _checkGithub();
+          _settleRow(ghRow, ghCheck);
+          if (ghCheck.state != DoctorCheckState.ok) {
+            for (final (_, tapRow) in tapRows) {
+              tapRow.skip(note: 'skipped');
+            }
+            return [ghCheck];
+          }
+          final tapChecks = await Future.wait([
+            for (final (tap, tapRow) in tapRows)
+              () async {
+                tapRow.begin(Activities.checking);
+                final check = await _checkHomebrewTap(tap);
+                _settleRow(tapRow, check);
+                return check;
+              }(),
+          ]);
+          return [ghCheck, ...tapChecks];
+        }());
+      }
+      if (usesMacSigning) {
+        groups.add(runRow('dev-id', 'Developer ID cert', _checkDeveloperId));
+        groups.add(runRow('notary', 'Apple notarization', _checkNotary));
+        if (needsMacOsNativeHelper) {
+          groups.add(
+            runRow(
+              'native-helper',
+              'Native build helper',
+              () => _checkMacOsNativeHelper(units),
+            ),
+          );
+        }
+      }
+      if (needsLinuxContainer.needed) {
+        groups.add(
+          runRow(
+            'container',
+            'Container runtime',
+            () =>
+                _checkContainerRuntime(required: needsLinuxContainer.required),
+          ),
+        );
+      }
+      for (final dockerfile in needsLinuxContainer.dockerfiles) {
+        final row = board.add(
+          'dockerfile:$dockerfile',
+          'Linux Dockerfile',
+          coordinate: needsLinuxContainer.dockerfiles.length > 1
+              ? dockerfile
+              : null,
+        );
+        final check = _checkDockerfile(dockerfile);
+        _settleRow(row, check);
+        groups.add(Future.value([check]));
+      }
+
+      checks = [for (final group in await Future.wait(groups)) ...group];
+    } finally {
+      board.discard();
+    }
+
+    output.heading(heading);
     output.blank();
     for (final check in checks) {
       final (mark, state) = switch (check.state) {
@@ -181,6 +248,33 @@ Example: rk doctor
       (check) => check.state == DoctorCheckState.failed,
     );
     return hasFailure ? ExitCodes.refused : ExitCodes.ok;
+  }
+
+  static void _settleRow(Row row, DoctorCheck check) {
+    switch (check.state) {
+      case DoctorCheckState.ok:
+        row.complete(
+          check.detail,
+          mark: Mark.done,
+          tone: RuntimeState.satisfied,
+        );
+      case DoctorCheckState.warn:
+        row.complete(
+          check.detail,
+          mark: Mark.warning,
+          tone: RuntimeState.attention,
+        );
+      case DoctorCheckState.failed:
+        if (row.state == RowState.active) {
+          row.fail(note: check.detail);
+        } else {
+          row.complete(
+            check.detail,
+            mark: Mark.blocked,
+            tone: RuntimeState.failure,
+          );
+        }
+    }
   }
 
   ({bool needed, bool required, List<String> dockerfiles}) _needsLinuxContainer(

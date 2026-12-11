@@ -32,7 +32,7 @@
   SDK pairing, and idempotent `rk release` when `git-tag` is already published.
 - **Security & supply-chain hardening:** Bounded streaming gzip decoding in
   `ArchiveReader.decode`, exact numeric asset-ID downloads for glob-metacharacter
-  names, hardened `--network=none --read-only` smoke containers, symlink refusal
+  names, hardened network-isolated read-only smoke containers, symlink refusal
   on custom asset staging, macOS `@rpath/` dylib normalization with strict
   `codesign --verify`, and `rk use --list` formatting for path/Git Pub installs.
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -27,6 +28,34 @@ import 'package:test/test.dart';
 
 import 'scripted_tools.dart';
 import 'support/memory_source_tree.dart';
+
+class _BlockingTools implements Tools {
+  _BlockingTools(this._handler);
+
+  final Future<ToolResult> Function(String key) _handler;
+  final List<String> started = [];
+
+  @override
+  Future<ToolResult> run(
+    String executable,
+    List<String> arguments, {
+    String? workingDirectory,
+    Map<String, String>? environment,
+    Duration? timeout,
+    List<int>? stdin,
+  }) {
+    final key = '$executable ${arguments.join(' ')}'.trim();
+    started.add(key);
+    return _handler(key);
+  }
+
+  @override
+  Future<int> runInteractive(
+    String executable,
+    List<String> arguments, {
+    String? workingDirectory,
+  }) => throw UnimplementedError();
+}
 
 class _StubRegistry implements RegistryReader {
   _StubRegistry(this.versionsByPackage);
@@ -283,6 +312,117 @@ binary.linux_dockerfile = "tool/linux.Dockerfile"
         expect(code, ExitCodes.refused);
         expect(buffer.toString(), contains('push access required'));
         expect(buffer.toString(), contains('Docker/Podman not running'));
+      },
+    );
+
+    test(
+      'runs independent checks concurrently and streams live terminal progress',
+      () async {
+        final tree = MemorySourceTree({
+          'pubspec.yaml': 'name: tool\nversion: 1.0.0\nexecutables:\n  tool:\n',
+          'tool/linux.Dockerfile': 'FROM ubuntu:22.04\n',
+        }, description: '/repo/tool');
+        final diagnostics = Diagnostics();
+        final resolution = Resolution.resolve(
+          ReleaseConfig.parse(
+            '''
+schema = 3
+[release.cli]
+tag = "v{version}"
+homebrew.tap = "owner/homebrew-tap"
+publish = ["git-tag", "github-release", "homebrew"]
+binary.platforms = ["linux-x64"]
+binary.linux_dockerfile = "tool/linux.Dockerfile"
+''',
+            'release.toml',
+            diagnostics,
+          )!,
+          tree,
+          diagnostics,
+        )!;
+
+        final gitRelease = Completer<ToolResult>();
+        final ghRelease = Completer<ToolResult>();
+        final tapRelease = Completer<ToolResult>();
+        final tools = _BlockingTools((key) {
+          return switch (key) {
+            'git --version' => gitRelease.future,
+            'git config --bool tag.gpgSign' => Future.value(ok('false')),
+            'gh auth status --active --hostname github.com' => ghRelease.future,
+            'gh repo view owner/homebrew-tap --json viewerPermission' =>
+              tapRelease.future,
+            _ => Future.value(ToolResult(exitCode: 1, stdout: '', stderr: '')),
+          };
+        });
+
+        final buffer = StringBuffer();
+        final output = Output(
+          sink: buffer.write,
+          isTerminal: true,
+          useColor: false,
+          terminalWidth: 100,
+        );
+        final runFuture = DoctorCommand(
+          output: output,
+          tools: tools,
+          capabilities: HostCapabilities(
+            hostPlatform: 'macos-arm64',
+            containerRuntime: 'docker',
+          ),
+          resolution: resolution,
+          tree: tree,
+          git: GitState(
+            root: '/repo/tool',
+            head: 'a' * 40,
+            branch: 'main',
+            isClean: true,
+            uncommitted: const [],
+            headIsPushed: true,
+            hasRemote: true,
+            aheadOfUpstream: 0,
+            tags: const [],
+            signingConfigured: false,
+            originUrl: 'owner/tool',
+          ),
+          environment: const {},
+        ).run();
+
+        // Give the zero-delay timer a turn to paint live progress while both
+        // git and gh are still blocked.
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(
+          tools.started,
+          containsAll([
+            'git --version',
+            'gh auth status --active --hostname github.com',
+          ]),
+          reason: 'independent probes must launch concurrently',
+        );
+        expect(buffer.toString(), contains('Doctor · tool'));
+        expect(buffer.toString(), contains('checking'));
+        expect(buffer.toString(), contains('waiting on GitHub CLI'));
+
+        gitRelease.complete(ok('git version 2.45.0'));
+        ghRelease.complete(ok(''));
+        tapRelease.complete(ok('{"viewerPermission":"ADMIN"}'));
+
+        final code = await runFuture;
+        expect(code, ExitCodes.ok, reason: buffer.toString());
+        final doc = jsonDecode(output.report.encode(exit: code)) as Map;
+        final names = [
+          for (final check in (doc['doctor'] as Map)['checks'] as List)
+            (check as Map)['name'],
+        ];
+        expect(
+          names,
+          equals([
+            'Git',
+            'GitHub CLI',
+            'Homebrew tap',
+            'Container runtime',
+            'Linux Dockerfile',
+          ]),
+        );
       },
     );
   });
