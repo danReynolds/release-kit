@@ -168,7 +168,7 @@ final _projectSettings = [
     empty: true,
     choices: ReleaseConfig.targetNames,
     sameAs: _itself,
-    hint: 'Run rk target list to see what each choice does.',
+    hint: 'Run rk help targets to see what each choice does.',
   ),
   const _Setting(
     'binary.platforms',
@@ -211,7 +211,7 @@ final _projectSettings = [
     'homebrew.tap = "some-org/tools", as brew tap names it; omit it for '
         '<GitHub owner>/tap',
     check: _tapName,
-    hint: 'Run rk target homebrew for the inferred default and example.',
+    hint: 'Run rk help target homebrew for the inferred default and example.',
   ),
   const _Setting(
     'homebrew.description',
@@ -377,7 +377,7 @@ class _Reader {
           source: table.locationOf('publish'),
           remedy:
               'move it to the relevant [[release.$name.project]] row\n'
-              'Run rk target ${target.configName} for a complete example.',
+              'Run rk help target ${target.configName} for a complete example.',
         );
       }
     }
@@ -654,7 +654,7 @@ class _Reader {
           table.locationOf('publish'),
           '${target.configName} needs ${prerequisite.configName}',
           'add "${prerequisite.configName}", or drop "${target.configName}"\n'
-              'Run rk target ${target.configName} for its requirements.',
+              'Run rk help target ${target.configName} for its requirements.',
         );
       }
     }
@@ -701,7 +701,7 @@ class _Reader {
         'homebrew needs ${prerequisite.configName}',
         'add "${prerequisite.configName}" and its prerequisites to the unit '
             'publish list, or drop "homebrew"\n'
-            'Run rk target homebrew for a complete example.',
+            'Run rk help target homebrew for a complete example.',
       );
     }
     for (final project in homebrew) {
@@ -710,7 +710,7 @@ class _Reader {
         project.location,
         'a Homebrew project in "$name" names no binary platforms',
         'add binary.platforms, or drop "homebrew"\n'
-            'Run rk target homebrew for supported values and an example.',
+            'Run rk help target homebrew for supported values and an example.',
       );
     }
   }

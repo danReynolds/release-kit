@@ -34,6 +34,7 @@ import 'package:rk/src/engine/git.dart';
 import 'package:rk/src/engine/inspect.dart';
 import 'package:rk/src/output/output.dart';
 import 'package:rk/src/engine/registry.dart';
+import 'package:rk/src/engine/release_choice.dart';
 import 'package:rk/src/engine/resolve.dart';
 import 'package:rk/src/engine/release_source.dart';
 import 'package:rk/src/engine/stage.dart';
@@ -46,30 +47,33 @@ import 'package:rk/src/engine/timings.dart';
 const _usage = '''
 rk makes releasing code simple
 
-Release this project
+Release
   rk init                         choose what to release; writes release.toml
   rk status [unit]                what is released, staged and left to do; bare rk too
   rk stage [unit]                 build and check what a release publishes; publishes nothing
   rk release [unit]               release what is not released yet, in dependency order
-  rk plan [unit]                  the release graph: each unit's steps and what they wait on
-  rk target [name]                the targets this rk supports, or one in detail
-  rk clean                        remove this repository's staged release work
+
+Maintain & inspect
   rk doctor                       check local tools, credentials, and certificates
-  rk help [command]               this, or one command's flags and examples
+  rk clean [--stale]              remove this repository's staged release work
+  rk plan [unit]                  the release graph: each unit's steps and what they wait on
 
 Run locally
-  rk use [source] [-p project]        choose the source of your commands
-  rk install [source] [-p project]    prepare an installation without switching
-  rk uninstall [source] [-p project]  remove an inactive installation
+  rk use [source] [-p project]    switch, install, update, or remove local CLI installations
+
+Help
+  rk help [command|targets]       this, one command's usage, or supported targets (rk help targets)
 
 Flags
   --json      the machine surface (doc/json.md)
-  -y, --yes   release, clean or uninstall: confirm without an interactive prompt
+  -y, --yes   release, clean or use uninstall: confirm without an interactive prompt
   --timings   stage or release: how long each step took, after the run
               (and .rk/timings.json, a trace Perfetto opens)
   --write     init: write the default configuration without a prompt
-  --latest    install: get the latest compatible version without changing source
-  --live      use/install local: run source directly instead of a prepared build (--clean alias)
+  --stale     clean: remove only stages from commits other than HEAD
+  --latest    use install: get the latest compatible version without changing source
+  --live      use local: run source directly instead of a prepared build
+  --rebuild   use local: force a fresh compiled local snapshot
   --version   print this binary's version and exit
 
 Marks: ✓ done,  · already satisfied,  ✗ problem or conflict,  ! warning,
@@ -191,7 +195,6 @@ const _verbs = <String, ({String usage, Set<String> flags})>{
     flags: {'-h', '--help', '--json', '-y', '--yes', '--stale'},
   ),
   'doctor': (usage: DoctorCommand.usage, flags: {'-h', '--help', '--json'}),
-  'target': (usage: TargetCommand.usage, flags: {'-h', '--help', '--json'}),
   'help': (usage: _usage, flags: {'-h', '--help', '--json'}),
 };
 
@@ -212,9 +215,8 @@ String _takes(String command) {
 }
 
 const _commands =
-    'the commands are init, status, stage, release, plan, target, clean, '
-    'doctor, use, install, uninstall and help; a unit follows one, as in '
-    'rk status [unit]';
+    'the commands are init, status, stage, release, doctor, clean, plan, use '
+    'and help; a unit follows one, as in rk status [unit]';
 
 Future<void> main(List<String> args) {
   // A reader that stops reading, as `rk --help | head -1` does, closes the
@@ -262,9 +264,9 @@ Future<void> runRk(
     await _help(positional.skip(1).toList(), flags, json: json);
     return;
   }
-  if (const {'use', 'install', 'uninstall'}.contains(first)) {
+  if (first == 'use') {
     await installations.loadLibrary();
-    await installations.installationMain(args, first!);
+    await installations.installationMain(args);
     return;
   }
   final command = first ?? 'status';
@@ -273,12 +275,21 @@ Future<void> runRk(
   final output = Output.stdio(json: json, command: command);
 
   if (!_verbs.containsKey(command)) {
+    final moved = switch (command) {
+      'target' =>
+        'rk target moved to rk help targets (or rk help target <name>)',
+      'install' =>
+        'rk install moved to rk use install <source> [--latest] [-p project]',
+      'uninstall' =>
+        'rk uninstall moved to rk use uninstall <source> [--yes] [-p project]',
+      _ => null,
+    };
     return _refuse(
       output,
       Diagnostic(
         code: 'RK-CLI-003',
         message: 'rk has no command named "$command"',
-        remedy: _commands,
+        remedy: moved ?? _commands,
       ),
       json: json,
     );
@@ -331,9 +342,6 @@ Future<void> runRk(
                 positional.length <= 2
             ? 'rk $command takes no unit — it applies to the whole '
                   'repository, and got "$target"'
-            : command == 'target'
-            ? 'rk target takes "list" or one release choice name, and '
-                  'got "${positional.skip(1).join(' ')}"'
             : 'rk takes a verb and a unit, and got '
                   '"${positional.join(' ')}"',
         remedy: 'rk help $command',
@@ -391,7 +399,6 @@ Future<void> runRk(
         interactive: !json,
       ),
       'doctor' => await _doctor(output, pubEndpoint: pubEndpoint),
-      'target' => TargetCommand(output: output).run(target),
       'plan' => await _plan(output, target),
       _ => await _status(output, target, pubEndpoint: pubEndpoint),
     };
@@ -447,7 +454,7 @@ Future<void> runRk(
   if (json) stdout.write(output.report.encode(exit: code));
 }
 
-/// `rk help [command]`: what `rk [command] --help` prints.
+/// `rk help [command|targets]`: command usage or supported target reference.
 Future<void> _help(
   List<String> words,
   Set<String> flags, {
@@ -466,6 +473,27 @@ Future<void> _help(
       json: json,
     );
   }
+  final first = words.firstOrNull;
+  if (first == 'targets' || first == 'target') {
+    if (words.length > 2) {
+      return _refuse(
+        output,
+        Diagnostic(
+          code: 'RK-CLI-007',
+          message:
+              'rk help target takes "list" or one target name, and got '
+              '"${words.skip(1).join(' ')}"',
+          remedy: 'Run rk help targets to see supported targets.',
+        ),
+        json: json,
+      );
+    }
+    final choiceName = words.length == 2 ? words[1] : null;
+    final code = TargetCommand(output: output).run(choiceName);
+    exitCode = code;
+    if (json) stdout.write(output.report.encode(exit: code));
+    return;
+  }
   if (words.length > 1) {
     return _refuse(
       output,
@@ -477,19 +505,30 @@ Future<void> _help(
       json: json,
     );
   }
-  final named = words.firstOrNull ?? 'help';
+  final named = first ?? 'help';
+  if (ReleaseChoice.named(named) != null) {
+    final code = TargetCommand(output: output).run(named);
+    exitCode = code;
+    if (json) stdout.write(output.report.encode(exit: code));
+    return;
+  }
   String? usage = _verbs[named]?.usage;
-  if (const {'use', 'install', 'uninstall'}.contains(named)) {
+  if (named == 'use') {
     await installations.loadLibrary();
     usage = installations.installationUsage;
   }
   if (usage == null) {
+    final moved = switch (named) {
+      'install' => 'rk install moved to rk use install · rk help use',
+      'uninstall' => 'rk uninstall moved to rk use uninstall · rk help use',
+      _ => null,
+    };
     return _refuse(
       output,
       Diagnostic(
         code: 'RK-CLI-003',
         message: 'rk has no command named "$named"',
-        remedy: _commands,
+        remedy: moved ?? _commands,
       ),
       json: json,
     );

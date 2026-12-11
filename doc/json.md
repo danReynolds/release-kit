@@ -16,7 +16,7 @@ rk stage [unit] --json                  prepare all units, or one named unit
 rk status <unit> --json                 inspect local stage and public state
 rk release [unit] --yes --json          publish and read back without prompting
 rk release [unit] --yes --json          idempotent: already-published, no second act
-rk target list --json                    installed rk's static release choices
+rk help targets --json                   installed rk's static release choices
 rk clean --json                          preview local stage cleanup
 rk clean --yes --json                    remove the reviewed local stages
 ```
@@ -142,8 +142,8 @@ bytes can prevent a partially completed release from resuming.
 
 ## Target reference
 
-`rk target list --json` returns all entries in `release_choices[]`;
-`rk target <name> --json` returns the same array shape filtered to one entry. Each entry
+`rk help targets --json` returns all entries in `release_choices[]`;
+`rk help target <name> --json` returns the same array shape filtered to one entry. Each entry
 contains `id`, `label`, `category`, `summary`, `description`, `requires[]`, a
 `select[]` guide, `configure[]`, `native_configuration[]`, an optional
 `supported_binary_platforms[]`, and a minimal `example`. `category` is
@@ -233,7 +233,7 @@ rk may have acted; the diagnosis directory holds the detailed evidence.
 
 ## Installation management
 
-`rk use`, `rk install`, and `rk uninstall` add an `installations` object with
+`rk use` (including `rk use install` and `rk use uninstall`) adds an `installations` object with
 `root`, `managed_bin`, `projects[]`, and `outcomes[]`. Each project has its native
 `project` name, complete `commands[]`, nullable RK `selected` source,
 `resolved_commands` (command to PATH-resolved filename or null), `current_sources`

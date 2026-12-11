@@ -107,7 +107,7 @@ accepted upload, so it overrides `confirm`.
 4. Add its module to `TargetCatalog.moduleFor`, an exhaustive switch that
    does not compile until every `PublishTarget` has one.
 5. Place it in a publication lane in `Publication.publish`.
-6. Add the installed-binary reference shown by `rk target <name>`.
+6. Add the installed-binary reference shown by `rk help target <name>`.
 7. Extend `unit_release_test` for its identity, files and order, and add
    client tests for exact, absent, conflict, uncertain acts, and read-back.
 

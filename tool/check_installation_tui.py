@@ -29,7 +29,7 @@ import pyte
 
 class Terminal:
     def __init__(self, executable, command, project, home, *, cols=132, rows=32, arguments=(), environment=None):
-        self.mouse = command in ('use', 'install', 'uninstall')  # all open the use table
+        self.mouse = command == 'use'  # opens the use table
         self.master, self.slave = pty.openpty()
         self.set_size(cols, rows)
         self.before = termios.tcgetattr(self.slave)
@@ -210,16 +210,15 @@ def main():
     executable = parser.parse_args().executable.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='rk-native-tui-') as temporary:
         root = Path(temporary).resolve()
-        home = root / 'install'
+        home = root / 'use-open'
         project = fixture(home, True)
-        for command in ['install', 'uninstall']:
-            with Terminal(executable, command, project, home) as terminal:
-                terminal.wait(f'rk {command}')
-                terminal.wait('Choose what runs locally.')
-                terminal.send(b'\x1b')
-                terminal.finish()
+        with Terminal(executable, 'use', project, home) as terminal:
+            terminal.wait('rk use')
+            terminal.wait('Choose what runs locally.')
+            terminal.send(b'\x1b')
+            terminal.finish()
         assert not (home / 'data/rk/bin/orbit').exists(), 'opening the table changed routing'
-        print('install/uninstall: open the use table; inline restored', flush=True)
+        print('use: open and dismiss without changing routing; inline restored', flush=True)
 
         home = root / 'use'
         project = fixture(home, True)
@@ -272,7 +271,7 @@ def main():
         assert (project / 'release.toml').exists()
         print('init: review, Back, create; inline restored', flush=True)
 
-        for command in ['use', 'install', 'uninstall', 'init']:
+        for command in ['use', 'init']:
             home = root / f'narrow-{command}'
             project = fixture(home, command != 'init')
             with Terminal(executable, command, project, home, cols=40, rows=18) as terminal:

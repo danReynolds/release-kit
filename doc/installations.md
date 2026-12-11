@@ -6,14 +6,15 @@ From a project with `release.toml`:
 rk use                          # compare sources and available updates
 rk use --list                   # inspect without opening the TUI
 rk use local                    # reuse this checkout's stage or compile, then select
-rk use local --clean             # run source directly while editing
-rk install homebrew             # install without changing the selection
-rk install homebrew --latest    # install the latest compatible version
-rk use homebrew                 # select it; install first if missing
-rk uninstall pub                # confirm removal of an inactive installation
+rk use local --live              # run source directly while editing
+rk use local --rebuild           # force a fresh compiled local snapshot
+rk use install homebrew          # install without changing the selection
+rk use install homebrew --latest # install the latest compatible version
+rk use homebrew                  # select it; install first if missing
+rk use uninstall pub             # confirm removal of an inactive installation
 ```
 
-Bare `rk install` and `rk uninstall` open the same table as `rk use`, which
+`rk use` with no source opens the interactive table, which
 installs, updates and removes from its rows.
 
 The picker opens inline beneath your prompt and grows to fit its content, up to
@@ -106,8 +107,8 @@ its package name; the bare table lets you work through all of them:
 ```sh
 rk use
 rk use local -p orbit_cli
-rk install pub --project orbit_admin
-rk uninstall homebrew -p orbit_cli --yes
+rk use install pub --project orbit_admin
+rk use uninstall homebrew -p orbit_cli --yes
 ```
 
 `-p` names the native package, not a release unit or an individual command. If
@@ -123,7 +124,7 @@ from any directory.
 
 | Source | When offered | Preparation and execution |
 | --- | --- | --- |
-| Local | Package declares executables | Reuse this clean checkout's staged binary for the host, or compile a development snapshot (`--clean` runs source with Dart) |
+| Local | Package declares executables | Reuse this clean checkout's staged binary for the host, or compile a development snapshot (`--live` runs source with Dart) |
 | Homebrew | Project publishes to Homebrew | Install the configured tap/formula with `--skip-link`; launch it through Homebrew's `opt` link, which follows upgrades |
 | Pub | Project publishes to pub.dev | Activate the package with `--no-executables`; run its native global activation |
 | GitHub | Project publishes native binaries through GitHub Releases | Download the latest stable release matching the unit's tag pattern and the current platform |
@@ -151,16 +152,16 @@ commands then launch those compiled copies without starting Dart's compiler.
 After editing or pulling source, run `rk use local` again to rebuild. RK does
 not pull source or check it for changes on every launch.
 
-`rk install local` prepares without switching, keeping the currently selected
+`rk use install local` prepares without switching, keeping the currently selected
 copy usable. `rk use local` prepares and selects. An installed copy from the
 same stage archive is reused, including after `rk clean` removes the stage.
 The copy lives in the installation store, independently of the stage. Stage
 preparation never changes the selected installation. Both commands accept
-`--clean` to retain direct Dart source execution, where edits take effect on
+`--live` to retain direct Dart source execution, where edits take effect on
 the next invocation. A live checkout counts as installed only while selected.
 The launched program keeps your working directory, arguments and stdio in
 both modes. Compiled programs see their executable as `Platform.script`;
-use `--clean` for programs that require source-relative files or JIT features.
+use `--live` for programs that require source-relative files or JIT features.
 `--list --json` identifies Local's `mode`, original `checkout`, installed
 `version`, and artifact `location`. New compiled builds also record `build`:
 `built_at` (UTC completion time), `commit` and `dirty`. The table and `--list`
@@ -243,7 +244,7 @@ Compiled Local keeps working if source edits break compilation. A failed
 `rk use local` leaves the previous compiled commands selected. A successful
 rebuild retires older copies, except copies still used by any launcher.
 
-With `rk use local --clean`, `rk` runs the source itself: while that checkout
+With `rk use local --live`, `rk` runs the source itself: while that checkout
 does not compile, `rk use` cannot run to switch back. Fix the source, or run
 an already installed rk by its path from the checkout:
 
@@ -299,7 +300,7 @@ separate runtime and AOT module. Pure Dart projects can use `dart compile exe`
 for declarations without the helper. Failed builds leave the selected command
 usable and never silently drop declarations or native libraries.
 
-With `--clean`, for a package whose resolved dependencies contain `hook/build.dart`, RK
+With `--live`, for a package whose resolved dependencies contain `hook/build.dart`, RK
 starts Dart in the owning package so a cold launch prepares its native assets.
 A generated bootstrap then starts the original entrypoint in an isolate with
 the caller's working directory. Arguments, stdin, exit status and Platform.script

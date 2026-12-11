@@ -37,13 +37,32 @@ void main() {
       for (final args in [
         ['use', 'local', 'extra'],
         ['use', 'pub', '--latest'],
-        ['install', 'pub', '--yes'],
-        ['use', 'pub', '--clean'],
-        ['use', '--clean'],
-        ['uninstall', 'local', '--clean'],
+        ['use', 'install', 'pub', '--yes'],
+        ['use', 'pub', '--live'],
+        ['use', '--live'],
+        ['use', 'uninstall', 'local', '--live'],
+        ['use', 'local', '--live', '--rebuild'],
+        ['use', 'pub', '--rebuild'],
+        ['use', 'install'],
+        ['use', 'uninstall'],
+        ['use', 'local', '--clean'],
+        ['install', 'pub'],
+        ['uninstall', 'local'],
       ]) {
         expect(rk(project.directory, args).code, 2, reason: '$args');
       }
+      final movedInstall = rk(project.directory, ['install', 'pub']);
+      expect(
+        movedInstall.problems.single['remedy'],
+        contains('rk use install'),
+      );
+      final movedUninstall = rk(project.directory, ['uninstall', 'pub']);
+      expect(
+        movedUninstall.problems.single['remedy'],
+        contains('rk use uninstall'),
+      );
+      final renamedClean = rk(project.directory, ['use', 'local', '--clean']);
+      expect(renamedClean.problems.single['message'], contains('--live'));
       final unsupported = rk(project.directory, ['use', 'homebrew']);
       expect(unsupported.code, 1, reason: unsupported.all);
       expect(
@@ -122,7 +141,7 @@ void main() {
         'void main() { print(missingOne); print(missingTwo); }',
       );
       final nested = Directory('${project.directory}/nested')..createSync();
-      final failed = rk(nested.path, ['install', 'local']);
+      final failed = rk(nested.path, ['use', 'install', 'local']);
       expect(failed.code, 1, reason: failed.all);
       final problem = failed.problems.single;
       expect(problem['message'], contains('missingOne'));
@@ -142,6 +161,7 @@ void main() {
       expect(saved.readAsStringSync(), evidence);
       expect(Directory('${nested.path}/.rk').existsSync(), isFalse);
       final human = Rk(nested.path)([
+        'use',
         'install',
         'local',
       ], environment: environment);
@@ -152,9 +172,9 @@ void main() {
     },
   );
 
-  test('--clean selects source execution and observes the next edit', () async {
+  test('--live selects source execution and observes the next edit', () async {
     final project = fixture(scratch, commands: ['orbit']);
-    final used = rk(project.directory, ['use', 'local', '--clean']);
+    final used = rk(project.directory, ['use', 'local', '--live']);
     expect(used.code, 0, reason: used.all);
     final state = installations(used)['projects'].single;
     expect(state['sources']['local']['mode'], 'live');
@@ -175,10 +195,8 @@ void main() {
     File(
       '${project.directory}/CHANGELOG.md',
     ).writeAsBytesSync(latin1.encode('## 1.2.0\n\nCaf\u00e9.\n'));
-    for (final command in ['use', 'install', 'uninstall']) {
-      final listed = rk(project.directory, [command, '--list']);
-      expect(listed.code, 0, reason: '$command: ${listed.all}');
-    }
+    final listed = rk(project.directory, ['use', '--list']);
+    expect(listed.code, 0, reason: listed.all);
   });
 
   test(
@@ -207,7 +225,7 @@ publish = ["pub.dev"]
         (installations(inventory)['projects'] as List).map((p) => p['project']),
         ['first', 'second'],
       );
-      final ambiguous = rk(scratch.path, ['install', 'local']);
+      final ambiguous = rk(scratch.path, ['use', 'install', 'local']);
       expect(ambiguous.code, 1, reason: ambiguous.all);
       expect(ambiguous.problems.single['message'], contains('Choose one'));
       final filtered = rk(scratch.path, ['use', '--list', '-p', 'second']);

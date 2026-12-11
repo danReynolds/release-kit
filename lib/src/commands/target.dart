@@ -12,16 +12,16 @@ final class TargetCommand {
   const TargetCommand({required this.output});
 
   static const usage = '''
-rk target [name] [--json]
+rk help targets [--json]
+rk help target <name> [--json]
 
 List what this rk can create or publish, or explain one target: what it
 needs, how to select it, and a minimal configuration.
 Reads nothing from the current folder; rk status shows what is set up here.
 
-rk target and rk target list both list them.
 --json    emit the reference as one structured report
 
-Example: rk target pub.dev
+Example: rk help target pub.dev
 ''';
 
   final Output output;
@@ -36,7 +36,7 @@ Example: rk target pub.dev
           message: 'rk does not support a release choice named "$name"',
           remedy:
               'Supported: ${ReleaseChoice.values.map((item) => item.id).join(', ')}\n'
-              'Run rk target list to see what each one does.',
+              'Run rk help targets to see what each one does.',
         ),
       );
       return ExitCodes.usage;
@@ -56,7 +56,7 @@ Example: rk target pub.dev
     _choiceGroup('Local output', ReleaseChoiceCategory.localOutput);
     _choiceGroup('Release targets', ReleaseChoiceCategory.releaseTarget);
     output.blank();
-    output.say('Details and configuration: rk target <name>');
+    output.say('Details and configuration: rk help target <name>');
     return ExitCodes.ok;
   }
 

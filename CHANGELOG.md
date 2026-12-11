@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+- **Streamlined command surface (breaking):** Consolidated `rk` from 12 top-level
+  verbs down to 8 focused commands grouped by workflow in `rk --help`
+  (**Release**: `init`, `status`, `stage`, `release`; **Maintain & inspect**:
+  `doctor`, `clean`, `plan`; **Run locally**: `use`; plus `help`).
+  - Folded `rk target [name]` into `rk help targets`, `rk help target <name>`,
+    and `rk help <target-name>` (with `--json` preserved).
+  - Folded `rk install` and `rk uninstall` into `rk use install <source>` and
+    `rk use uninstall <source>`.
+  - Added `--rebuild` to `rk use local` / `rk use install local` to force a
+    fresh compiled snapshot from the CLI, and retired the legacy clean flag
+    alias in favor of `--live`.
+  - Removed top-level verbs (`rk target`, `rk install`, `rk uninstall`) and the
+    retired flag return clear migration hints pointing to their new commands.
+
 ## 0.3.1
 
 - **Live progress & parallel checks across commands:** `rk doctor` now runs

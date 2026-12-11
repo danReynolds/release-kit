@@ -22,7 +22,7 @@ void main() {
   tearDownAll(() => outsideRepository.deleteSync(recursive: true));
 
   test('list names every release choice, outside any repository', () {
-    final run = rk(['target', 'list']);
+    final run = rk(['help', 'targets']);
 
     expect(run.code, 0, reason: run.all);
     for (final choice in ReleaseChoice.values) {
@@ -35,7 +35,7 @@ void main() {
       ('homebrew', ['binary', 'git-tag', 'github-release', 'homebrew.tap']),
       ('binary', ['binary.platforms']),
     ]) {
-      final run = rk(['target', choice]);
+      final run = rk(['help', 'target', choice]);
 
       expect(run.code, 0, reason: run.all);
       for (final name in names) {
@@ -44,16 +44,17 @@ void main() {
       for (final platform in ReleaseConfig.supportedPlatformsList) {
         expect(run.stdout, contains(platform), reason: choice);
       }
+      expect(rk(['help', choice]).stdout, run.stdout);
     }
   });
 
   test('JSON is the same static catalog with no local selection claims', () {
-    final run = rk(['target', 'list', '--json']);
+    final run = rk(['help', 'targets', '--json']);
     final choices = (run.json['release_choices'] as List)
         .cast<Map<String, Object?>>();
 
     expect(run.code, 0, reason: run.all);
-    expect(run.json['command'], 'target');
+    expect(run.json['command'], 'help');
     expect(
       choices.map((choice) => choice['id']),
       ReleaseChoice.values.map((choice) => choice.id),
@@ -65,7 +66,7 @@ void main() {
   });
 
   test('detail JSON keeps the catalog shape and filters to one choice', () {
-    final run = rk(['target', 'homebrew', '--json']);
+    final run = rk(['help', 'target', 'homebrew', '--json']);
     final choices = (run.json['release_choices'] as List)
         .cast<Map<String, Object?>>();
 
@@ -81,7 +82,7 @@ void main() {
   });
 
   test('every documented example is accepted by the config parser', () {
-    final run = rk(['target', 'list', '--json']);
+    final run = rk(['help', 'targets', '--json']);
     final choices = (run.json['release_choices'] as List)
         .cast<Map<String, Object?>>();
 
@@ -117,23 +118,28 @@ void main() {
   });
 
   test(
-    'an unknown name is a usage error with a discovery remedy; no name lists',
+    'an unknown name is a usage error with a discovery remedy; no name lists; removed rk target points to rk help targets',
     () {
-      final unknown = rk(['target', 'npm', '--json']);
+      final unknown = rk(['help', 'target', 'npm', '--json']);
       expect(unknown.code, 2, reason: unknown.all);
       expect(unknown.problems.single['code'], 'RK-CLI-003');
       expect(unknown.problems.single['message'], contains('"npm"'));
-      expect(unknown.problems.single['remedy'], contains('rk target list'));
+      expect(unknown.problems.single['remedy'], contains('rk help targets'));
 
-      // No name lists them, as `rk target list` does.
-      final missing = rk(['target', '--json']);
+      // No name lists them, as `rk help targets` does.
+      final missing = rk(['help', 'target', '--json']);
       expect(missing.code, 0, reason: missing.all);
       expect(missing.problems, isEmpty);
       expect(
         missing.json['release_choices'],
-        rk(['target', 'list', '--json']).json['release_choices'],
+        rk(['help', 'targets', '--json']).json['release_choices'],
       );
-      expect(rk(['target']).stdout, rk(['target', 'list']).stdout);
+      expect(rk(['help', 'target']).stdout, rk(['help', 'targets']).stdout);
+
+      final removed = rk(['target', 'list', '--json']);
+      expect(removed.code, 2, reason: removed.all);
+      expect(removed.problems.single['code'], 'RK-CLI-003');
+      expect(removed.problems.single['remedy'], contains('rk help targets'));
     },
   );
 }

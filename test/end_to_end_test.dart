@@ -1136,6 +1136,8 @@ publish = ["git-tag", "pub.dev"]
     // (`gh --generate-notes`, `--paginate`, `--limit`) and flags that were
     // proposed and never built. A gate that fails on those trains people to
     // silence it.
+    // Historical CHANGELOG entries record flags that were later renamed.
+    const retiredInChangelog = {'--clean'};
     for (final path in ['CHANGELOG.md', 'README.md', 'doc/json.md']) {
       final file = File(path);
       // "no `--force`" is a promise about what rk deliberately lacks, which
@@ -1147,6 +1149,9 @@ publish = ["git-tag", "pub.dev"]
           .map((m) => m.group(2)!)
           .toSet();
       for (final flag in named) {
+        if (path == 'CHANGELOG.md' && retiredInChangelog.contains(flag)) {
+          continue;
+        }
         expect(
           accepted,
           contains(flag),

@@ -420,7 +420,7 @@ final class InitPlan {
           : path.substring(0, path.length - '/Cargo.toml'.length);
       found.add(
         'Cargo crate "${manifest.name}" at $dir needs a hand-authored '
-        'build command in release.toml (see rk target list)',
+        'build command in release.toml (see rk help targets)',
       );
     }
     return found;

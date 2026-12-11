@@ -287,7 +287,7 @@ class InitCommand {
       output.next('rk status');
       output.say(
         'Learn about release choices and customization: '
-        'rk target list',
+        'rk help targets',
       );
       return ExitCodes.ok;
     }

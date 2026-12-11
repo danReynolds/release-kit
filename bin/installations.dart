@@ -23,30 +23,31 @@ import 'package:rk/src/targets/pub_dev/installation.dart';
 import 'package:rk/src/tui/use_picker.dart';
 
 const installationUsage = '''
-rk use [source] [-p project]       install if needed, then select
-rk install [source] [-p project]   prepare without switching
-rk uninstall [source] [-p project] remove an inactive installation
+rk use [source] [-p project]              install if needed, then switch
+rk use install <source> [-p project]      prepare or update without switching
+rk use uninstall <source> [-p project]    remove an inactive installation
 
 Sources: local, homebrew, pub, github — only those configured for this project.
 No source: open the matrix in a terminal, or list sources when redirected.
---latest        install: get the latest compatible version; keep the selected source
---live          use/install local: run source directly; default Local reuses a stage or builds (--clean alias)
+--latest        use install: get the latest compatible version; keep the selected source
+--live          use [install] local: run source directly instead of a prepared build
+--rebuild       use [install] local: force a fresh compiled local snapshot
 --list          inspect available sources and current selection; no changes
 -p, --project   package name; required for an explicit source in a multi-app repo
 --json          one structured report, no TUI or prompts
--y, --yes       uninstall: confirm removal of that exact installation
+-y, --yes       use uninstall: confirm removal of that exact installation
 
 Run inside a directory containing release.toml, or one of its descendants.
 SDK packages are not installations. A project's commands switch together.
 Local reuses a completed host-platform stage of this clean checkout, or builds it.
 ''';
 
-Future<void> installationMain(List<String> args, String command) async {
+Future<void> installationMain(List<String> args) async {
   final json = args.contains('--json');
-  final output = Output.stdio(json: json, command: command);
+  final output = Output.stdio(json: json, command: 'use');
   var code = ExitCodes.ok;
   try {
-    code = await _run(args, command, output, json);
+    code = await _run(args, output, json);
   } on Exception catch (error) {
     final failure = installationFailure(error);
     code = _reportFailure(output, failure);
@@ -104,28 +105,39 @@ int _reportFailure(
   return code;
 }
 
-/// What [args] ask of rk [command], with the first usage error among them.
+/// What [args] ask of `rk use`, with the first usage error among them.
 ({
+  InstallationAction action,
   String? project,
   String? source,
   bool list,
   bool yes,
   bool latest,
   bool live,
+  bool rebuild,
   bool help,
   String? error,
 })
-_arguments(List<String> args, String command) {
+_arguments(List<String> args) {
+  var action = InstallationAction.use;
+  var explicitAction = false;
   String? project, source, error;
-  var list = false, yes = false, latest = false, live = false, help = false;
-  final rest = [...args]..remove(command);
+  var list = false,
+      yes = false,
+      latest = false,
+      live = false,
+      rebuild = false,
+      help = false;
+  final rest = [...args]..remove('use');
   for (var i = 0; i < rest.length && error == null; i++) {
     final arg = rest[i];
     switch (arg) {
       case '--latest':
         latest = true;
-      case '--live' || '--clean':
+      case '--live':
         live = true;
+      case '--rebuild':
+        rebuild = true;
       case '--list':
         list = true;
       case '--json': // Owned by the output.
@@ -134,6 +146,8 @@ _arguments(List<String> args, String command) {
         yes = true;
       case '-h' || '--help':
         help = true;
+      case _ when arg == '--' 'clean':
+        error = '--clean was renamed to --live.';
       case _
           when arg == '-p' ||
               arg == '--project' ||
@@ -148,30 +162,54 @@ _arguments(List<String> args, String command) {
               : '';
           if (project.isEmpty) error = '$arg needs a package name.';
         }
+      case 'install' when !explicitAction && source == null:
+        action = InstallationAction.install;
+        explicitAction = true;
+      case 'uninstall' when !explicitAction && source == null:
+        action = InstallationAction.uninstall;
+        explicitAction = true;
       case _ when !arg.startsWith('-') && source == null:
         source = arg;
       default:
         error = 'Unexpected argument: $arg';
     }
   }
-  if (latest && (command != 'install' || source == null || list)) {
-    error = '--latest needs an explicit rk install source.';
+  if (error == null && !help) {
+    if (explicitAction && source == null && !list) {
+      error =
+          'rk use ${action.name} needs a source (local, homebrew, pub, github) '
+          '— or run rk use for the interactive matrix.';
+    } else if (explicitAction && list) {
+      error = '--list does not take ${action.name}; run rk use --list.';
+    } else if (latest &&
+        (action != InstallationAction.install || source == null || list)) {
+      error = '--latest needs rk use install <source>.';
+    } else if (latest && source == 'local') {
+      error = followsCheckout;
+    } else if (live && rebuild) {
+      error = '--live and --rebuild cannot be combined.';
+    } else if (live &&
+        (source != 'local' || action == InstallationAction.uninstall || list)) {
+      error = '--live needs rk use local or rk use install local.';
+    } else if (rebuild &&
+        (source != 'local' || action == InstallationAction.uninstall || list)) {
+      error = '--rebuild needs rk use local or rk use install local.';
+    } else if (yes &&
+        (action != InstallationAction.uninstall || source == null || list)) {
+      error = '--yes needs rk use uninstall <source>.';
+    } else if (list && source != null) {
+      error = '--list does not select a source.';
+    }
   }
-  if (latest && source == 'local') error = followsCheckout;
-  if (live && (source != 'local' || command == 'uninstall' || list)) {
-    error = '--live/--clean needs rk use local or rk install local.';
-  }
-  if (yes && (command != 'uninstall' || source == null || list)) {
-    error = '--yes needs an explicit rk uninstall source.';
-  }
-  if (list && source != null) error = '--list does not select a source.';
   return (
+    action: action,
     project: project,
     source: source,
     list: list,
     yes: yes,
     latest: latest,
     live: live,
+    rebuild: rebuild,
     help: help,
     error: error,
   );
@@ -196,19 +234,14 @@ String? _installationRoot() {
   return root;
 }
 
-Future<int> _run(
-  List<String> args,
-  String command,
-  Output output,
-  bool json,
-) async {
-  final asked = _arguments(args, command);
+Future<int> _run(List<String> args, Output output, bool json) async {
+  final asked = _arguments(args);
   if (asked.error case final usageError?) {
     output.problem(
       Diagnostic(
         code: 'RK-CLI-005',
         message: usageError,
-        remedy: 'rk help $command',
+        remedy: 'rk help use',
       ),
     );
     return ExitCodes.usage;
@@ -276,13 +309,13 @@ Future<int> _run(
   if (asked.source != null && source == null) {
     throw InstallationFailure(
       'Unknown source: ${asked.source}',
-      'Use rk $command --list to see supported sources.',
+      'Use rk use --list to see supported sources.',
     );
   }
   if (source != null && projects.length != 1) {
     throw InstallationFailure(
       'Choose one executable project.',
-      'Add -p ${projects.first.name}, or run rk $command for the matrix. Available: ${projects.map((p) => p.name).join(', ')}.',
+      'Add -p ${projects.first.name}, or run rk use for the matrix. Available: ${projects.map((p) => p.name).join(', ')}.',
     );
   }
   if (source != null && !projects.single.sources.contains(source)) {
@@ -323,7 +356,7 @@ Future<int> _run(
       ),
     },
   );
-  final commandAction = InstallationAction.values.byName(command);
+  final commandAction = asked.action;
   final outcomes = <String>[];
   Future<List<ProjectInstallations>> refresh() async {
     final states = await Future.wait([
@@ -361,7 +394,7 @@ Future<int> _run(
       check: (project, source, check) =>
           manager.latest(project, source, check: check),
       perform: perform,
-      command: 'rk $command',
+      command: 'rk use',
     );
     // The picker refreshes after operations. Dismissing it is not another
     // inspection: a Homebrew subprocess here delayed even an idle Ctrl+C.
@@ -386,7 +419,7 @@ Future<int> _run(
       if (!interactive) {
         throw const InstallationFailure(
           'Removal needs confirmation.',
-          'Repeat the same rk uninstall command with --yes to confirm.',
+          'Repeat the same rk use uninstall command with --yes to confirm.',
         );
       }
       final states = await refresh();
@@ -436,7 +469,13 @@ Future<int> _run(
         });
       }
       final result = await perform(
-        Operation(project, source, commandAction, release: release),
+        Operation(
+          project,
+          source,
+          commandAction,
+          release: release,
+          forceRebuild: asked.rebuild,
+        ),
         reportProgress,
       );
       board?.discard();

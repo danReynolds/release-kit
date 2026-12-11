@@ -105,7 +105,7 @@ $ rk status --json | jq -c '.units[].targets[] | {kind, coordinate, verdict}'
 | RubyGems | planned | |
 
 After the yes, rk checks the `dart pub` and `gh` sign-ins once a run, and
-runs `dart pub login` if Pub needs it. `rk target <name>` explains a
+runs `dart pub login` if Pub needs it. `rk help target <name>` explains a
 target's settings with an example.
 
 <details>
@@ -156,7 +156,7 @@ $ dart install rk                     # Dart 3.10.4 or newer
 | [Release status](doc/status.md) | what `rk status` reads, and what each line means |
 | [The release pipeline](doc/release-pipeline.md) | stages, ordering and recovery |
 | [CLI artifacts](doc/cli-artifacts.md) | binary layouts, signing and compile-time metadata |
-| [Installations](doc/installations.md) | `rk use`, `rk install` and `rk uninstall` |
+| [Installations](doc/installations.md) | `rk use` (switch, install, uninstall, and live/compiled local builds) |
 | [JSON](doc/json.md) and [codes](doc/codes.md) | the `--json` contract, and every refusal with its fix |
 | [Adding a target](doc/adding-a-target.md) | how a new destination joins the pipeline |
 
