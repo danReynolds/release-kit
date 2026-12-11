@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../../engine/process_guard.dart';
 import '../../engine/reconciliation.dart';
 import '../../engine/tools.dart';
 import '../../engine/verdict.dart';
@@ -509,6 +510,7 @@ class GithubRelease {
     } on Object catch (error) {
       return failed('the private draft could not be prepared: $error');
     }
+    ProcessGuard.trackScratch(scratch);
     try {
       String draftId;
       late List<GithubReleaseAssetUpload> missing;
@@ -534,6 +536,29 @@ class GithubRelease {
             '${reconciliation.inspection.detail ?? reconciliation.inspection.verdict.name}. '
             '${_startOver(candidate.id)}',
           );
+        }
+        // An interrupted upload leaves GitHub's documented `starter` asset on
+        // the private draft. Because the draft metadata and every finished
+        // asset already match our frozen release, deleting only those
+        // incomplete starter assets lets re-running self-heal without
+        // re-uploading finished archives.
+        for (final starter in reconciliation.starterAssets) {
+          draftEffect = DraftEffect.uncertain;
+          final deleted = await tools.run('gh', [
+            'api',
+            '-X',
+            'DELETE',
+            'repos/$repository/releases/assets/${starter.id}',
+          ], workingDirectory: workingDirectory);
+          if (!deleted.ok) {
+            return failed(
+              'incomplete asset ${starter.asset.publicName} on private draft '
+              '${candidate.id} could not be removed for retry: '
+              '${deleted.summary}. ${_startOver(candidate.id)}',
+              transcript: deleted.transcript,
+            );
+          }
+          draftEffect = DraftEffect.changed;
         }
         draftId = candidate.id;
         missing = reconciliation.missing;
@@ -643,11 +668,18 @@ class GithubRelease {
               reconciliation.missing.any(
                 (missing) => missing.publicName == name,
               )) {
+            final interruptedStarter = reconciliation.starterAssets.any(
+              (starter) => starter.asset.publicName == name,
+            );
             return failed(
-              'uploading $name to private draft $draftId could not be '
-              'reconciled by bytes: '
-              '${reconciliation.inspection.detail ?? reconciliation.inspection.verdict.name}. '
-              '${_startOver(draftId)}',
+              interruptedStarter
+                  ? 'uploading $name to private draft $draftId did not finish '
+                        '(left incomplete on the draft); re-run to replace '
+                        'only this upload and continue'
+                  : 'uploading $name to private draft $draftId could not be '
+                        'reconciled by bytes: '
+                        '${reconciliation.inspection.detail ?? reconciliation.inspection.verdict.name}. '
+                        '${_startOver(draftId)}',
               transcript: uploaded.transcript,
             );
           }
@@ -727,6 +759,7 @@ class GithubRelease {
     } on Object catch (error) {
       return failed('the private release draft failed: $error');
     } finally {
+      ProcessGuard.untrackScratch(scratch);
       try {
         await scratch.delete(recursive: true);
       } on Object {
@@ -735,7 +768,11 @@ class GithubRelease {
     }
   }
 
-  ({Inspection inspection, List<GithubReleaseAssetUpload> missing})
+  ({
+    Inspection inspection,
+    List<GithubReleaseAssetUpload> missing,
+    List<({GithubReleaseAssetUpload asset, String id})> starterAssets,
+  })
   _inspectDraftSubset(
     _Release draft, {
     required String tag,
@@ -750,6 +787,7 @@ class GithubRelease {
           'the candidate release is not private',
         ),
         missing: const [],
+        starterAssets: const [],
       );
     }
     if (!draft.titleReadable || !draft.bodyReadable || draft.assets == null) {
@@ -758,6 +796,7 @@ class GithubRelease {
           'the private draft metadata or inventory is unreadable',
         ),
         missing: const [],
+        starterAssets: const [],
       );
     }
     final differences = <String, String>{};
@@ -778,10 +817,23 @@ class GithubRelease {
     for (final name in extra) {
       differences[name] = 'not in the frozen release inventory';
     }
-    final missing = [
-      for (final asset in expected)
-        if (!draft.assets!.contains(asset.publicName)) asset,
-    ];
+    final missing = <GithubReleaseAssetUpload>[];
+    final starterAssets = <({GithubReleaseAssetUpload asset, String id})>[];
+    final presentUploaded = <GithubReleaseAssetUpload>[];
+    final metadata = draft.assetMetadata;
+    for (final asset in expected) {
+      if (!draft.assets!.contains(asset.publicName)) {
+        missing.add(asset);
+        continue;
+      }
+      final info = metadata?[asset.publicName];
+      if (info != null && info.state == 'starter' && info.id != null) {
+        starterAssets.add((asset: asset, id: info.id!));
+        missing.add(asset);
+      } else {
+        presentUploaded.add(asset);
+      }
+    }
     if (differences.isNotEmpty) {
       return (
         inspection: Inspection.conflict(
@@ -789,17 +841,19 @@ class GithubRelease {
           evidence: differences,
         ),
         missing: missing,
+        starterAssets: const [],
       );
     }
-    final present = expected
-        .where((asset) => draft.assets!.contains(asset.publicName))
-        .toList();
     final bytes = _inspectDraftAssets(
       draft,
-      {for (final asset in present) asset.publicName: asset.sha256},
-      {for (final asset in present) asset.publicName: asset.size},
+      {for (final asset in presentUploaded) asset.publicName: asset.sha256},
+      {for (final asset in presentUploaded) asset.publicName: asset.size},
     );
-    return (inspection: bytes, missing: missing);
+    return (
+      inspection: bytes,
+      missing: missing,
+      starterAssets: bytes.isExact ? starterAssets : const [],
+    );
   }
 
   Future<_Lookup> _viewById(String id) async {

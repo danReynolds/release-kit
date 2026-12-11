@@ -12,12 +12,14 @@
 /// models to the engine, keeping source discovery outside its policy layer.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:rk/src/builds/capability.dart';
 import 'package:rk/src/commands/clean.dart';
 import 'package:rk/src/commands/init.dart';
+import 'package:rk/src/engine/process_guard.dart';
 import 'package:rk/src/tui/init_picker.dart' deferred as init_ui;
 import 'installations.dart' deferred as installations;
 import 'package:rk/src/commands/plan.dart';
@@ -346,6 +348,18 @@ Future<void> runRk(
 
   int code;
   String? crash;
+  StreamSubscription<ProcessSignal>? sigint;
+  try {
+    sigint = ProcessSignal.sigint.watch().listen((_) {
+      unawaited(sigint?.cancel());
+      output.close();
+      ProcessGuard.shutdown();
+      if (!json) stderr.writeln('\nInterrupted.');
+      exit(130);
+    });
+  } on Object {
+    // Signal watching is best-effort on platforms or runtimes without SIGINT.
+  }
   try {
     code = switch (command) {
       'stage' || 'release' => await _release(
@@ -401,6 +415,7 @@ Future<void> runRk(
     // Rendering owns a repeating timer while a step is running, and a timer
     // keeps the isolate alive. Without this, a thrown exception turns a crash
     // into a hang.
+    await sigint?.cancel();
     output.close();
   }
 
@@ -569,6 +584,15 @@ void _recordDiagnosis(Output output, int code, {String? crash}) {
     crash: crash,
   );
   output.say('what this run saw: $at');
+  if (crash == null) {
+    final toolOutputs = [
+      for (final name in output.report.attachments.keys)
+        if (name.startsWith('tool-output/')) name,
+    ];
+    if (toolOutputs.length == 1) {
+      output.say('full log: $at/${toolOutputs.single}');
+    }
+  }
 }
 
 Future<int> _init(

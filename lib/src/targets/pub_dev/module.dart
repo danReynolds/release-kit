@@ -204,6 +204,9 @@ final class PubDevTargetModule extends TargetModule {
           next: 'rk status ${unit.name}',
         );
 
+  @override
+  bool get needsSignIn => true;
+
   /// Before staging, the native configuration must publish where this
   /// target does; with [signIn], after the yes, Pub must hold a token or a
   /// session for it.

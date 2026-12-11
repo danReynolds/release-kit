@@ -8,6 +8,7 @@ import '../builds/dart_native.dart';
 import '../builds/macos_identity.dart';
 import '../engine/diagnostic.dart';
 import '../engine/git.dart';
+import '../engine/process_guard.dart';
 import '../engine/publish_target.dart';
 import '../engine/receipt.dart';
 import '../engine/resolve.dart';
@@ -31,6 +32,7 @@ final class StageRunner {
     required this.tools,
     required this.capabilities,
     required this.targets,
+    this.confirm,
   });
 
   final GitState initialGit;
@@ -40,6 +42,11 @@ final class StageRunner {
 
   /// The modules that prepare each target's work.
   final TargetCatalog targets;
+
+  /// Asks the operator at a terminal when a staging prerequisite (such as
+  /// multiple matching signing certificates) needs a choice; null in
+  /// non-interactive or `--yes` runs.
+  final Future<String?> Function(String prompt)? confirm;
 
   // One bound across the repository, not four more builds for every unit.
   // Pub validation and compilation compete for the same CPU and memory.
@@ -101,7 +108,13 @@ final class StageRunner {
       ]);
     }
     if (!check.reusable && MacIdentity.signs(unit)) {
-      run.identity = await MacIdentity.settle(tools, output, unit, initialGit);
+      run.identity = await MacIdentity.settle(
+        tools,
+        output,
+        unit,
+        initialGit,
+        confirm: confirm,
+      );
       if (run.identity == null) return false;
     }
     return true;
@@ -373,8 +386,9 @@ final class StageRunner {
     ]);
 
     for (final chain in lanes.values) {
+      final directory = Directory(chain.repositoryRoot);
+      ProcessGuard.untrackScratch(directory);
       try {
-        final directory = Directory(chain.repositoryRoot);
         if (directory.existsSync()) directory.deleteSync(recursive: true);
       } on Object catch (error) {
         _stageOperationProblem('the ${unit.name} producer lane cleanup', error);
@@ -539,9 +553,11 @@ final class StageRunner {
   ) {
     final compiler = stage.sdk.executable;
     final directory = Directory.systemTemp.createTempSync('rk-lane-');
+    ProcessGuard.trackScratch(directory);
     try {
       source.export(directory.path, reader: project.name);
     } on Object {
+      ProcessGuard.untrackScratch(directory);
       directory.deleteSync(recursive: true);
       rethrow;
     }

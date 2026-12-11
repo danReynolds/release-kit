@@ -448,13 +448,14 @@ class HomebrewTap {
     final stale = Directory(checkout);
     if (stale.existsSync()) stale.deleteSync(recursive: true);
 
+    final gitAuth = _gitAuthEnvironment(Platform.environment);
     final cloned = await tools.run('git', [
       'clone',
       '--depth',
       '1',
       'https://github.com/$tap.git',
       checkout,
-    ]);
+    ], environment: gitAuth);
     if (!cloned.ok) {
       return TapOutcome.failed(cloned.summary, transcript: cloned.transcript);
     }
@@ -515,9 +516,12 @@ class HomebrewTap {
       );
     }
 
-    final pushed = await tools.run('git', const [
-      'push',
-    ], workingDirectory: checkout);
+    final pushed = await tools.run(
+      'git',
+      const ['push'],
+      workingDirectory: checkout,
+      environment: gitAuth,
+    );
     if (!pushed.ok) {
       // Only an actual rejection is the compare-and-swap failing; an auth
       // failure or an unreachable remote wearing "the tap moved" prose
@@ -541,6 +545,22 @@ class HomebrewTap {
             );
     }
     return const TapOutcome.updated();
+  }
+
+  /// Appends `gh auth git-credential` as an HTTPS credential helper for
+  /// `github.com` via `GIT_CONFIG_*` environment variables.
+  ///
+  /// Existing git credential helpers stay ahead of this fallback; SSH-only
+  /// Macs that ran `gh auth login` without `gh auth setup-git` can clone and
+  /// push the tap without modifying `~/.gitconfig` or exposing tokens to rk.
+  static Map<String, String> _gitAuthEnvironment(Map<String, String> base) {
+    final existing = int.tryParse(base['GIT_CONFIG_COUNT'] ?? '');
+    final count = existing != null && existing >= 0 ? existing : 0;
+    return {
+      'GIT_CONFIG_COUNT': '${count + 1}',
+      'GIT_CONFIG_KEY_$count': 'credential.https://github.com.helper',
+      'GIT_CONFIG_VALUE_$count': '!gh auth git-credential',
+    };
   }
 }
 

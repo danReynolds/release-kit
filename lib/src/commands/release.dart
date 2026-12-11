@@ -165,6 +165,7 @@ class ReleaseCommand {
     tools: tools,
     capabilities: capabilities,
     targets: inspector.targets,
+    confirm: assumeYes ? null : confirm,
   );
 
   late final _publication = Publication(

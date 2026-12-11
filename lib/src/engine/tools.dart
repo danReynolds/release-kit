@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'process_guard.dart';
 import 'timings.dart';
 
 /// Runs the native tools rk defers to.
@@ -235,89 +236,95 @@ class SystemTools implements StreamingTools {
           ? environment
           : {..._unattended, ...?environment},
     );
-    // Read before anything is written: a command that answers as it reads,
-    // as `git cat-file --batch` does, would otherwise fill its output pipe
-    // and stop reading while rk is still writing to it.
-    final stdout = _CapturedOutput(process.stdout);
-    final stderr = _CapturedOutput(process.stderr);
-    // Then the input is closed. Left open, a tool that reads stdin blocks on
-    // a pipe nobody will ever write to and burns the whole bound before rk
-    // kills it; closed, it sees EOF and fails in milliseconds. This governs
-    // stdin only — a tool that prompts on /dev/tty still holds rk's
-    // terminal, and the lever for those is the environment
-    // (GIT_TERMINAL_PROMPT and its kind), not this.
-    if (stdin != null) process.stdin.add(stdin);
-    unawaited(process.stdin.close().catchError((Object _) {}));
-    int? observedExitCode;
-    final exitCode = process.exitCode.then((code) {
-      observedExitCode = code;
-      return code;
-    });
-    final completed = Future.wait<Object?>([
-      exitCode,
-      stdout.done,
-      stderr.done,
-    ]);
-    if (bound == null) {
-      await completed;
-      return ToolResult._captured(
-        observedExitCode!,
-        stdout.takeBytes(),
-        _lenient.decode(stderr.takeBytes()),
-      );
-    }
-    final deadline = Completer<void>();
-    final timer = Timer(bound, deadline.complete);
-    late final bool timedOut;
+    ProcessGuard.trackProcess(process);
     try {
-      timedOut = await Future.any([
-        completed.then((_) => false),
-        deadline.future.then((_) => true),
-        if (cancellation != null) cancellation!.whenCancelled.then((_) => true),
+      // Read before anything is written: a command that answers as it reads,
+      // as `git cat-file --batch` does, would otherwise fill its output pipe
+      // and stop reading while rk is still writing to it.
+      final stdout = _CapturedOutput(process.stdout);
+      final stderr = _CapturedOutput(process.stderr);
+      // Then the input is closed. Left open, a tool that reads stdin blocks on
+      // a pipe nobody will ever write to and burns the whole bound before rk
+      // kills it; closed, it sees EOF and fails in milliseconds. This governs
+      // stdin only — a tool that prompts on /dev/tty still holds rk's
+      // terminal, and the lever for those is the environment
+      // (GIT_TERMINAL_PROMPT and its kind), not this.
+      if (stdin != null) process.stdin.add(stdin);
+      unawaited(process.stdin.close().catchError((Object _) {}));
+      int? observedExitCode;
+      final exitCode = process.exitCode.then((code) {
+        observedExitCode = code;
+        return code;
+      });
+      final completed = Future.wait<Object?>([
+        exitCode,
+        stdout.done,
+        stderr.done,
       ]);
-    } on Object {
-      await _cancel(stdout, stderr);
-      rethrow;
-    } finally {
-      timer.cancel();
-    }
+      if (bound == null) {
+        await completed;
+        return ToolResult._captured(
+          observedExitCode!,
+          stdout.takeBytes(),
+          _lenient.decode(stderr.takeBytes()),
+        );
+      }
+      final deadline = Completer<void>();
+      final timer = Timer(bound, deadline.complete);
+      late final bool timedOut;
+      try {
+        timedOut = await Future.any([
+          completed.then((_) => false),
+          deadline.future.then((_) => true),
+          if (cancellation != null)
+            cancellation!.whenCancelled.then((_) => true),
+        ]);
+      } on Object {
+        await _cancel(stdout, stderr);
+        rethrow;
+      } finally {
+        timer.cancel();
+      }
 
-    if (timedOut) {
-      // Killing is necessary only while the direct child is alive. A child
-      // that has already exited can still leave inherited pipe descriptors
-      // behind; canceling the captures below is what bounds that case.
-      if (observedExitCode == null) {
-        process.kill(ProcessSignal.sigterm);
-        try {
-          await exitCode.timeout(const Duration(seconds: 1));
-        } on TimeoutException {
-          process.kill(ProcessSignal.sigkill);
+      if (timedOut) {
+        // Killing is necessary only while the direct child is alive. A child
+        // that has already exited can still leave inherited pipe descriptors
+        // behind; canceling the captures below is what bounds that case.
+        if (observedExitCode == null) {
+          process.kill(ProcessSignal.sigterm);
           try {
             await exitCode.timeout(const Duration(seconds: 1));
           } on TimeoutException {
-            // The caller's result remains bounded even if the operating
-            // system does not report termination after SIGKILL.
+            process.kill(ProcessSignal.sigkill);
+            try {
+              await exitCode.timeout(const Duration(seconds: 1));
+            } on TimeoutException {
+              // The caller's result remains bounded even if the operating
+              // system does not report termination after SIGKILL.
+            }
           }
         }
+        await _cancel(stdout, stderr);
       }
-      await _cancel(stdout, stderr);
-    }
 
-    final capturedErr = _lenient.decode(stderr.takeBytes());
-    return ToolResult._captured(
-      timedOut
-          ? (cancellation?.cancelled == true ? 130 : 124)
-          : observedExitCode!,
-      stdout.takeBytes(),
-      timedOut
-          ? [
-              capturedErr.trimRight(),
-              cancellation?.cancelled == true
-                  ? 'inspection cancelled'
-                  : 'timed out after ${_durationLabel(bound)}',
-            ].where((line) => line.isNotEmpty).join('\n')
-          : capturedErr,
-    );
+      final capturedErr = _lenient.decode(stderr.takeBytes());
+      return ToolResult._captured(
+        timedOut
+            ? (cancellation?.cancelled == true ? 130 : 124)
+            : observedExitCode!,
+        stdout.takeBytes(),
+        timedOut
+            ? [
+                capturedErr.trimRight(),
+                cancellation?.cancelled == true
+                    ? 'inspection cancelled'
+                    : 'timed out after ${_durationLabel(bound)}',
+              ].where((line) => line.isNotEmpty).join('\n')
+            : capturedErr,
+      );
+    } finally {
+      ProcessGuard.untrackProcess(process);
+    }
   }
 
   static Future<void> _cancel(
@@ -391,48 +398,53 @@ class SystemTools implements StreamingTools {
       workingDirectory: workingDirectory,
       environment: environment,
     );
-    // The same closed stdin as [run], so a command that reads it sees EOF.
-    unawaited(process.stdin.close().catchError((Object _) {}));
-    // A listener that fails must not stop the reading: the process would go
-    // on writing into a closed pipe. What it threw is thrown once it ends.
-    Object? failure;
-    StackTrace? failureTrace;
-    void deliver(String line) {
-      if (failure != null) return;
-      try {
-        onLine(line);
-      } on Object catch (error, stackTrace) {
-        failure = error;
-        failureTrace = stackTrace;
+    ProcessGuard.trackProcess(process);
+    try {
+      // The same closed stdin as [run], so a command that reads it sees EOF.
+      unawaited(process.stdin.close().catchError((Object _) {}));
+      // A listener that fails must not stop the reading: the process would go
+      // on writing into a closed pipe. What it threw is thrown once it ends.
+      Object? failure;
+      StackTrace? failureTrace;
+      void deliver(String line) {
+        if (failure != null) return;
+        try {
+          onLine(line);
+        } on Object catch (error, stackTrace) {
+          failure = error;
+          failureTrace = stackTrace;
+        }
       }
-    }
 
-    Future<String> read(Stream<List<int>> stream) async {
-      final text = StringBuffer();
-      await stream
-          .transform(_lenient.decoder)
-          .map((chunk) {
-            text.write(chunk);
-            return chunk;
-          })
-          .transform(const LineSplitter())
-          .forEach(deliver);
-      return text.toString();
-    }
+      Future<String> read(Stream<List<int>> stream) async {
+        final text = StringBuffer();
+        await stream
+            .transform(_lenient.decoder)
+            .map((chunk) {
+              text.write(chunk);
+              return chunk;
+            })
+            .transform(const LineSplitter())
+            .forEach(deliver);
+        return text.toString();
+      }
 
-    final [stdout, stderr, exitCode] = await Future.wait<Object>([
-      read(process.stdout),
-      read(process.stderr),
-      process.exitCode,
-    ]);
-    if (failure case final failed?) {
-      Error.throwWithStackTrace(failed, failureTrace!);
+      final [stdout, stderr, exitCode] = await Future.wait<Object>([
+        read(process.stdout),
+        read(process.stderr),
+        process.exitCode,
+      ]);
+      if (failure case final failed?) {
+        Error.throwWithStackTrace(failed, failureTrace!);
+      }
+      return ToolResult(
+        exitCode: exitCode as int,
+        stdout: stdout as String,
+        stderr: stderr as String,
+      );
+    } finally {
+      ProcessGuard.untrackProcess(process);
     }
-    return ToolResult(
-      exitCode: exitCode as int,
-      stdout: stdout as String,
-      stderr: stderr as String,
-    );
   }
 
   @override

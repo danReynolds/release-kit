@@ -83,6 +83,9 @@ final class GithubReleaseTargetModule extends TargetModule {
             'and changelog; rk will not replace conflicting public bytes',
       );
 
+  @override
+  bool get needsSignIn => true;
+
   /// With [signIn], the GitHub CLI's session.
   @override
   Future<TargetReadiness> ready(

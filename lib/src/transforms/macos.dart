@@ -79,6 +79,7 @@ class MacOsSigner {
     if (!result.ok) return null;
 
     final identities = <SigningIdentity>[];
+    final seenSha1 = <String>{};
     for (final line in result.stdout.split('\n')) {
       if (!line.contains('Developer ID Application')) continue;
       final parsed = RegExp(
@@ -90,7 +91,7 @@ class MacOsSigner {
       final team = RegExp(
         r'\(([A-Z0-9]{10})\)$',
       ).firstMatch(name ?? '')?.group(1);
-      if (name != null && team != null) {
+      if (name != null && team != null && seenSha1.add(sha1)) {
         identities.add(SigningIdentity(name: name, team: team, sha1: sha1));
       }
     }

@@ -13,7 +13,7 @@ Hand-maintained, and checked both ways by `test/codes_index_test.dart`: a
 declared code missing from this table fails, a row here that nothing declares
 fails, and the count below is checked against the rows.
 
-95 codes across 27 families.
+96 codes across 27 families.
 
 
 ## RK-AUTH — Authorization
@@ -30,6 +30,7 @@ fails, and the count below is checked against the rows.
 | `RK-BREW-001` | the tap formula was not updated | `lib/src/targets/homebrew/module.dart` |
 | `RK-BREW-002` | the tap was updated and could not be read back | `lib/src/targets/homebrew/module.dart` |
 | `RK-BREW-003` | the public tap does not hold what rk pushed | `lib/src/targets/homebrew/module.dart` |
+| `RK-BREW-004` | the Homebrew tap is not accessible or the signed-in GitHub account cannot push to it | `lib/src/targets/homebrew/module.dart` |
 
 ## RK-BUILD — The build
 
@@ -118,7 +119,7 @@ RK-GIT-002 (no origin remote) is now RK-GIT-003, and is not reused.
 
 | code | says | declared in |
 |---|---|---|
-| `RK-GITHUB-010` | the GitHub CLI has no usable session | `lib/src/targets/github_release/module.dart` |
+| `RK-GITHUB-010` | the GitHub CLI has no usable session | `lib/src/targets/github_release/module.dart`, `lib/src/targets/homebrew/module.dart` |
 
 ## RK-HOST — What this machine can produce
 
