@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.1
+
+- **Live progress & parallel checks across commands:** `rk doctor` now runs
+  independent probes concurrently with an immediate live progress board,
+  cutting wall-clock time ~3x and eliminating silent startup pauses.
+- **Responsive `rk use`, `rk install`, and `rk uninstall`:** Explicit-source
+  install/switch/remove commands now display a live spinner board with elapsed
+  time (including during `--latest` lookups), inspect sources and projects in
+  parallel, and skip unnecessary post-action re-inspections outside `--json`.
+- **Snappier `rk stage` and `rk release` preparation:** Parallelized target
+  readiness checks, macOS notarization/baseline/certificate preflight, and
+  native-hook host checks with immediate live progress boards instead of
+  `800ms` silent gaps.
+- **Resilient macOS code signing:** Automatically retries transient Apple
+  timestamp-service unavailability errors during macOS signing with short
+  exponential backoff.
+
 ## 0.3.0
 
 - **Zero-config Linux native-hook builds & Dockerfile escape hatch:** Standard

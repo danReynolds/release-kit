@@ -154,6 +154,71 @@ void main() {
         );
       },
     );
+
+    test(
+      'sign retries transient Apple timestamp-service failures with backoff',
+      () async {
+        var attempts = 0;
+        final delays = <Duration>[];
+        final tools = RecordingTools(
+          answers: (key) {
+            if (!key.startsWith('codesign --force')) return null;
+            attempts++;
+            if (attempts < 3) {
+              return failed(
+                '/tmp/app.aot: The timestamp service is not available.',
+              );
+            }
+            return ok('');
+          },
+        );
+        final signer = MacOsSigner(
+          tools: tools,
+          wait: (delay) async => delays.add(delay),
+        );
+        final result = await signer.sign(
+          binary: '/tmp/app.aot',
+          identity: SigningIdentity(
+            name: _name,
+            team: 'TEAM123456',
+            sha1: _sha1,
+          ),
+          codeId: 'io.example.tool',
+        );
+
+        expect(result.ok, isTrue);
+        expect(attempts, 3);
+        expect(delays, [
+          const Duration(seconds: 1),
+          const Duration(seconds: 2),
+        ]);
+      },
+    );
+
+    test('sign does not retry non-timestamp codesign failures', () async {
+      var attempts = 0;
+      final delays = <Duration>[];
+      final tools = RecordingTools(
+        answers: (key) {
+          if (!key.startsWith('codesign --force')) return null;
+          attempts++;
+          return failed('errSecInternalComponent');
+        },
+      );
+      final signer = MacOsSigner(
+        tools: tools,
+        wait: (delay) async => delays.add(delay),
+      );
+      final result = await signer.sign(
+        binary: '/tmp/app.aot',
+        identity: SigningIdentity(name: _name, team: 'TEAM123456', sha1: _sha1),
+        codeId: 'io.example.tool',
+      );
+
+      expect(result.ok, isFalse);
+      expect(attempts, 1);
+      expect(delays, isEmpty);
+    });
   });
 }
 

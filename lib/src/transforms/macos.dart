@@ -54,9 +54,28 @@ List<int> _bytesOfHex(String hex) => [
 ];
 
 class MacOsSigner {
-  MacOsSigner({required this.tools});
+  MacOsSigner({required this.tools, Future<void> Function(Duration)? wait})
+    : _wait = wait ?? Future<void>.delayed;
 
   final Tools tools;
+  final Future<void> Function(Duration) _wait;
+
+  static const _tsaBackoffs = [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+  ];
+
+  static bool _isTransientTimestampFailure(ToolResult result) {
+    final text = '${result.stdout}\n${result.stderr}'.toLowerCase();
+    return text.contains('the timestamp service is not available') ||
+        text.contains('a timestamp was expected but was not found') ||
+        (text.contains('timestamp service') &&
+            (text.contains('timed out') ||
+                text.contains('unreachable') ||
+                text.contains('not available') ||
+                text.contains('connection')));
+  }
 
   /// The `Developer ID Application` identities in the login keychain, or
   /// null when the keychain could not be read at all.
@@ -122,7 +141,7 @@ class MacOsSigner {
       if (pinnedLibraries.isNotEmpty) {
         constraint.writeAsStringSync(libraryConstraintPlist(pinnedLibraries));
       }
-      return await tools.run('codesign', [
+      final args = [
         '--force',
         '--timestamp',
         '--options=runtime',
@@ -140,7 +159,14 @@ class MacOsSigner {
         '--sign',
         identity.sha1,
         binary,
-      ]);
+      ];
+      var result = await tools.run('codesign', args);
+      for (final delay in _tsaBackoffs) {
+        if (result.ok || !_isTransientTimestampFailure(result)) break;
+        await _wait(delay);
+        result = await tools.run('codesign', args);
+      }
+      return result;
     } finally {
       // Inputs to codesign, never artifacts: they must not survive into the
       // staged workspace, even when signing fails.

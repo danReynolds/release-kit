@@ -99,34 +99,52 @@ final class Publication {
       output,
       '${unit.name} ${unit.version} · preparing release',
       targets,
-      delay: briefPhase,
     );
     final environment = refreshEnvironment();
-    for (final targetKind in outstanding.map((item) => item.target).toSet()) {
-      final grouped = [
-        for (final target in outstanding)
-          if (target.target == targetKind) board[target.id],
-      ];
-      final module = inspector.targets.moduleFor(targetKind);
-      final rows = Rows(grouped)..begin(Activities.checking);
-      final readiness = await module.ready(
-        TargetReadinessContext(
-          tools: tools,
-          git: initialGit,
-          environment: environment,
-          progress: rows,
-        ),
-        unit,
-        signIn: false,
-      );
+    final kinds = outstanding.map((item) => item.target).toSet().toList();
+    final groupedByKind = <PublishTarget, List<Row>>{
+      for (final kind in kinds)
+        kind: [
+          for (final target in outstanding)
+            if (target.target == kind) board[target.id],
+        ],
+    };
+    for (final grouped in groupedByKind.values) {
+      Rows(grouped).begin(Activities.checking);
+    }
+    final results = await Future.wait([
+      for (final kind in kinds)
+        () async {
+          final grouped = groupedByKind[kind]!;
+          final module = inspector.targets.moduleFor(kind);
+          final readiness = await module.ready(
+            TargetReadinessContext(
+              tools: tools,
+              git: initialGit,
+              environment: environment,
+              progress: Rows(grouped),
+            ),
+            unit,
+            signIn: false,
+          );
+          if (readiness.problem == null) {
+            for (final row in grouped) {
+              row.complete(readiness.note);
+            }
+          } else {
+            for (final row in grouped) {
+              row.fail(activity: Activities.checking);
+            }
+          }
+          return (kind: kind, readiness: readiness);
+        }(),
+    ]);
+    for (final (:kind, :readiness) in results) {
       if (readiness.problem case final problem?) {
-        _stopBefore(board, grouped, Activities.checking);
+        _stopBefore(board, groupedByKind[kind]!, Activities.checking);
         output.problem(problem, unit: unit.name);
         output.halt(Stop.refused);
         return false;
-      }
-      for (final row in grouped) {
-        row.complete(readiness.note);
       }
     }
     board.discard();

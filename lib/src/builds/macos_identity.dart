@@ -60,7 +60,6 @@ final class MacIdentity {
     final project = _project(unit)!;
     final live = output.board(
       '${unit.name} ${unit.version} · preparing stage',
-      delay: briefPhase,
       heartbeat: true,
     );
     var boardDiscarded = false;
@@ -71,16 +70,49 @@ final class MacIdentity {
       }
     }
 
-    final row = live.add(
-      '${unit.name}/release-inputs',
-      'Release inputs',
-      coordinate: 'notarization and signing identity',
-    );
-    row.begin((
-      running: 'checking notarization',
-      failed: 'notarization check failed',
-    ));
-    final notary = await MacOsNotarizer(tools: tools).preflight();
+    final notaryRow = live.add(
+      '${unit.name}/notarization',
+      'Apple notarization',
+    )..begin(Activities.checking);
+    final baselineRow = live.add(
+      '${unit.name}/signing-baseline',
+      'Signing baseline',
+    )..begin(Activities.checking);
+    final certRow = live.add('${unit.name}/signing-cert', 'Developer ID cert')
+      ..begin(Activities.checking);
+
+    final (notary, baseline, certificates) = await (
+      () async {
+        final result = await MacOsNotarizer(tools: tools).preflight();
+        if (result.ok) {
+          notaryRow.complete('ready');
+        } else {
+          notaryRow.fail(note: 'not ready');
+        }
+        return result;
+      }(),
+      () async {
+        final result = await _baseline(tools, unit, project, git);
+        if (result.problem == null) {
+          baselineRow.complete(
+            result.requirement == null ? 'first signed release' : 'matched',
+          );
+        } else {
+          baselineRow.fail(note: 'unreadable');
+        }
+        return result;
+      }(),
+      () async {
+        final result = await MacOsSigner(tools: tools).availableIdentities();
+        if (result != null && result.isNotEmpty) {
+          certRow.complete('checked');
+        } else {
+          certRow.fail(note: result == null ? 'keychain unreadable' : 'none');
+        }
+        return result;
+      }(),
+    ).wait;
+
     if (!notary.ok) {
       live.conclude();
       output.problem(
@@ -95,18 +127,18 @@ final class MacIdentity {
       output.halt(Stop.refused);
       return null;
     }
-    row.begin((running: 'checking signing', failed: 'signing check failed'));
-    final baseline = await _baseline(tools, output, unit, project, git);
-    if (!baseline.ok) {
+    if (baseline.problem case final problem?) {
       live.conclude();
+      output.problem(problem, unit: unit.name);
+      output.halt(Stop.refused);
       return null;
     }
     final publishedRequirement = baseline.requirement;
     final certificate = await _certificate(
-      tools,
       output,
       unit,
       publishedRequirement,
+      certificates,
       confirm: confirm,
       onBeforePrompt: discardBoard,
     );
@@ -129,10 +161,7 @@ final class MacIdentity {
       output.halt(Stop.refused);
       return null;
     }
-    if (!boardDiscarded) {
-      row.complete('checked');
-      discardBoard();
-    }
+    discardBoard();
     return MacIdentity(
       codeId: codeId,
       certificate: certificate.name,
@@ -161,15 +190,13 @@ final class MacIdentity {
   /// or the one for the team [publishedRequirement] names. Null when the
   /// keychain cannot say which, having said why.
   static Future<SigningIdentity?> _certificate(
-    Tools tools,
     Output output,
     ResolvedUnit unit,
-    String? publishedRequirement, {
+    String? publishedRequirement,
+    List<SigningIdentity>? certificates, {
     Future<String?> Function(String prompt)? confirm,
     void Function()? onBeforePrompt,
   }) async {
-    final signer = MacOsSigner(tools: tools);
-    final certificates = await signer.availableIdentities();
     Diagnostic? refusal;
 
     if (certificates == null) {
@@ -335,19 +362,18 @@ final class MacIdentity {
   /// `ok`, and the sign step uses the native executable name.
   /// `unreadable` refuses the whole run before anything public acts. Not
   /// knowing the baseline is not permission to ship a new one.
-  static Future<({bool ok, String? requirement})> _baseline(
+  static Future<({Diagnostic? problem, String? requirement})> _baseline(
     Tools tools,
-    Output output,
     ResolvedUnit unit,
     ResolvedProject project,
     GitState git,
   ) async {
     if (!unit.publish.contains(PublishTarget.githubRelease) ||
         unit.tagPattern == null) {
-      return (ok: true, requirement: null);
+      return (problem: null, requirement: null);
     }
     final repository = git.originUrl;
-    if (repository == null) return (ok: true, requirement: null);
+    if (repository == null) return (problem: null, requirement: null);
 
     final published = PublishedIdentity(
       tools: tools,
@@ -359,8 +385,8 @@ final class MacIdentity {
       before: unit.version,
     );
     if (!history.readable) {
-      output.problem(
-        Diagnostic(
+      return (
+        problem: Diagnostic(
           code: 'RK-SIGN-004',
           message: 'the identity users already installed could not be read',
           remedy:
@@ -368,10 +394,8 @@ final class MacIdentity {
               'rk must read the complete public release history before it '
               'can decide this is the first signed release.',
         ),
-        unit: unit.name,
+        requirement: null,
       );
-      output.halt(Stop.refused);
-      return (ok: false, requirement: null);
     }
 
     for (final tag in history.tags!) {
@@ -392,14 +416,14 @@ final class MacIdentity {
       }
       switch (reading.answer) {
         case IdentityAnswer.found:
-          return (ok: true, requirement: reading.requirement);
+          return (problem: null, requirement: reading.requirement);
         case IdentityAnswer.none:
           // A release without this unit's macOS binary is not its signing
           // baseline. Continue to the next older release.
           continue;
         case IdentityAnswer.unreadable:
-          output.problem(
-            Diagnostic(
+          return (
+            problem: Diagnostic(
               code: 'RK-SIGN-004',
               message:
                   'the identity users already installed could not be '
@@ -410,13 +434,11 @@ final class MacIdentity {
                   'that release can be read, a new signature cannot be '
                   'proven continuous with it.',
             ),
-            unit: unit.name,
+            requirement: null,
           );
-          output.halt(Stop.refused);
-          return (ok: false, requirement: null);
       }
     }
-    return (ok: true, requirement: null);
+    return (problem: null, requirement: null);
   }
 
   /// [unit]'s binary project when it ships a macOS build.

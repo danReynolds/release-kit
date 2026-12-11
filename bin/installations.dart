@@ -14,6 +14,7 @@ import 'package:rk/src/engine/tools.dart';
 import 'package:rk/src/installations/local.dart';
 import 'package:rk/src/installations/manager.dart';
 import 'package:rk/src/installations/model.dart';
+import 'package:rk/src/installations/provider.dart';
 import 'package:rk/src/installations/store.dart';
 import 'package:rk/src/output/output.dart';
 import 'package:rk/src/targets/github_release/installation.dart';
@@ -325,9 +326,9 @@ Future<int> _run(
   final commandAction = InstallationAction.values.byName(command);
   final outcomes = <String>[];
   Future<List<ProjectInstallations>> refresh() async {
-    final states = [
-      for (final project in projects) await manager.inspect(project),
-    ];
+    final states = await Future.wait([
+      for (final project in projects) manager.inspect(project),
+    ]);
     output.report.section(ReportSection.installations, {
       'root': root,
       'managed_bin': store.bin,
@@ -352,8 +353,8 @@ Future<int> _run(
       stdin.hasTerminal &&
       stdout.hasTerminal &&
       environment['TERM'] != 'dumb';
-  final states = await refresh();
   if (source == null && !asked.list && interactive) {
+    final states = await refresh();
     final result = await runUsePicker(
       states: states,
       refresh: refresh,
@@ -377,8 +378,10 @@ Future<int> _run(
     if (result.exitCode != 0) return result.exitCode;
     if (outcomes.isEmpty) output.say('No installations changed.');
   } else if (source == null) {
+    final states = await refresh();
     _list(output, states);
   } else {
+    final project = projects.single;
     if (commandAction == InstallationAction.uninstall && !asked.yes) {
       if (!interactive) {
         throw const InstallationFailure(
@@ -386,26 +389,61 @@ Future<int> _run(
           'Repeat the same rk uninstall command with --yes to confirm.',
         );
       }
+      final states = await refresh();
       final installation = states.single.sources[source]?.installation;
       output.prompt(
-        'Remove ${projects.single.name} from ${source.label}${installation == null ? '' : ' (${installation.version})'}? [y/N] ',
+        'Remove ${project.name} from ${source.label}${installation == null ? '' : ' (${installation.version})'}? [y/N] ',
       );
       if (!{'y', 'yes'}.contains(stdin.readLineSync()?.trim().toLowerCase())) {
         output.say('Nothing removed.');
         return ExitCodes.ok;
       }
     }
+    final board = output.isTerminal
+        ? output.board(
+            '${project.name} · ${source.label}',
+            delay: Duration.zero,
+            heartbeat: true,
+          )
+        : null;
+    final row = board?.add(
+      '${project.name}/${source.name}',
+      project.name,
+      coordinate: source.label,
+    );
+    void reportProgress(String message) {
+      if (row != null) {
+        final label = message.endsWith('…')
+            ? message.substring(0, message.length - 1)
+            : message;
+        row.begin((running: label, failed: 'failed'));
+      } else {
+        output.say(message);
+      }
+    }
+
     try {
-      final release = asked.latest
-          ? await manager.latest(projects.single, source)
-          : null;
+      AvailableInstallation? release;
+      if (asked.latest) {
+        reportProgress('Checking latest ${source.label} release…');
+        release = await manager.latest(project, source);
+      }
+      if (row != null && row.state == RowState.pending) {
+        reportProgress(switch (commandAction) {
+          InstallationAction.use => 'Switching to ${source.label}…',
+          InstallationAction.install => 'Installing from ${source.label}…',
+          InstallationAction.uninstall => 'Removing from ${source.label}…',
+        });
+      }
       final result = await perform(
-        Operation(projects.single, source, commandAction, release: release),
-        (message) => output.say(message),
+        Operation(project, source, commandAction, release: release),
+        reportProgress,
       );
+      board?.discard();
       _result(output, result);
     } finally {
-      await refresh();
+      board?.discard();
+      if (json) await refresh();
     }
   }
   return ExitCodes.ok;

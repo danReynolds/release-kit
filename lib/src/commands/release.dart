@@ -648,7 +648,12 @@ class ReleaseCommand {
     // list and parsed it back apart two lines later carried an arm for a
     // shape its own encoder could not produce.
     final byReason = <String, List<String>>{};
-    final envImage = _refreshEnvironment()['RK_DART_BUILD_IMAGE'];
+    final env = _refreshEnvironment();
+    final envImage = env['RK_DART_BUILD_IMAGE'];
+    final asyncProbes = <Future<void> Function()>[];
+    final macChecks = <(ResolvedProject, String)>[];
+    final linuxChecks = <(ResolvedProject, String)>[];
+
     for (final project in unit.projects) {
       final hasHooks = projectUsesDartBuildHooks(
         project,
@@ -671,64 +676,110 @@ class ReleaseCommand {
             platform == capabilities.hostPlatform &&
             platform.startsWith('macos-') &&
             tools is SystemTools) {
-          final env = _refreshEnvironment();
-          final compiler = DartSdk.ambient().executable;
-          final probe = await probeLocalNativeBuildHelper(
-            tools: tools,
-            compiler: compiler,
-            helper: env['RK_DART_BUILD_TOOL'],
-            separateAot: true,
-            hasDefines: project.dartDefines.isNotEmpty,
-            workingDirectory: git.root,
-            environment: env,
-          );
-          if (!probe.ready) {
-            byReason
-                .putIfAbsent(
-                  '${probe.detail ?? 'native build helper is not ready'} — '
-                  '${probe.remedy ?? 'install rk-dart-build and matching Dart SDK'}',
-                  () => [],
-                )
-                .add(platform);
-            continue;
-          }
-        }
-        if (hasHooks &&
+          macChecks.add((project, platform));
+        } else if (hasHooks &&
             platform.startsWith('linux-') &&
             platform != capabilities.hostPlatform) {
-          final runtime = await capabilities.containerRuntime();
-          if (runtime == null) {
-            byReason
-                .putIfAbsent(
-                  'native hooks need Docker or Podman running on this host — '
-                  'start Docker Desktop (or podman) and re-run',
-                  () => [],
-                )
-                .add(platform);
-            continue;
-          }
-          if (envImage != null && envImage.isNotEmpty) {
-            final tag = expandLinuxBuildImage(envImage, platform);
-            final present = await tools.run(runtime, [
-              'image',
-              'inspect',
-              '--format',
-              '{{.Id}}',
-              tag,
-            ]);
-            if (!present.ok) {
-              byReason
-                  .putIfAbsent(
-                    'RK_DART_BUILD_IMAGE "$tag" is not built locally — build '
-                    'or pull it, unset RK_DART_BUILD_IMAGE to use rk\'s '
-                    'built-in Linux image, or declare binary.linux_dockerfile '
-                    'in release.toml',
-                    () => [],
-                  )
-                  .add(platform);
-            }
-          }
+          linuxChecks.add((project, platform));
         }
+      }
+    }
+
+    if (macChecks.isNotEmpty || linuxChecks.isNotEmpty) {
+      final board = output.board(
+        '${unit.name} ${unit.version} · checking host',
+        heartbeat: true,
+      );
+      try {
+        if (macChecks.isNotEmpty) {
+          final row = board.add(
+            '${unit.name}/host-macos',
+            'Native build helper',
+          )..begin(Activities.checking);
+          asyncProbes.add(() async {
+            final compiler = DartSdk.ambient().executable;
+            var allReady = true;
+            for (final (project, platform) in macChecks) {
+              final probe = await probeLocalNativeBuildHelper(
+                tools: tools,
+                compiler: compiler,
+                helper: env['RK_DART_BUILD_TOOL'],
+                separateAot: true,
+                hasDefines: project.dartDefines.isNotEmpty,
+                workingDirectory: git.root,
+                environment: env,
+              );
+              if (!probe.ready) {
+                allReady = false;
+                byReason
+                    .putIfAbsent(
+                      '${probe.detail ?? 'native build helper is not ready'} — '
+                      '${probe.remedy ?? 'install rk-dart-build and matching Dart SDK'}',
+                      () => [],
+                    )
+                    .add(platform);
+              }
+            }
+            if (allReady) {
+              row.complete('ready');
+            } else {
+              row.fail(note: 'not ready');
+            }
+          });
+        }
+        if (linuxChecks.isNotEmpty) {
+          final row = board.add('${unit.name}/host-linux', 'Container runtime')
+            ..begin(Activities.checking);
+          asyncProbes.add(() async {
+            final runtime = await capabilities.containerRuntime();
+            if (runtime == null) {
+              for (final (_, platform) in linuxChecks) {
+                byReason
+                    .putIfAbsent(
+                      'native hooks need Docker or Podman running on this host — '
+                      'start Docker Desktop (or podman) and re-run',
+                      () => [],
+                    )
+                    .add(platform);
+              }
+              row.fail(note: 'not running');
+              return;
+            }
+            var allReady = true;
+            if (envImage != null && envImage.isNotEmpty) {
+              for (final (_, platform) in linuxChecks) {
+                final tag = expandLinuxBuildImage(envImage, platform);
+                final present = await tools.run(runtime, [
+                  'image',
+                  'inspect',
+                  '--format',
+                  '{{.Id}}',
+                  tag,
+                ]);
+                if (!present.ok) {
+                  allReady = false;
+                  byReason
+                      .putIfAbsent(
+                        'RK_DART_BUILD_IMAGE "$tag" is not built locally — build '
+                        'or pull it, unset RK_DART_BUILD_IMAGE to use rk\'s '
+                        'built-in Linux image, or declare binary.linux_dockerfile '
+                        'in release.toml',
+                        () => [],
+                      )
+                      .add(platform);
+                }
+              }
+            }
+            if (allReady) {
+              row.complete('$runtime ready');
+            } else {
+              row.fail(note: 'image missing');
+            }
+          });
+        }
+        await Future.wait([for (final probe in asyncProbes) probe()]);
+      } finally {
+        board.discard();
       }
     }
     if (byReason.isEmpty) return null;

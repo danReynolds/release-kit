@@ -43,16 +43,22 @@ class InstallationManager {
   final Map<String, String> environment;
 
   Future<ProjectInstallations> inspect(ExecutableProject project) async {
-    final states = <InstallationSource, SourceInspection>{};
-    for (final source in project.sources) {
-      try {
-        states[source] = await _provider(project, source).inspect(project);
-      } on Exception catch (error) {
-        states[source] = SourceInspection(
-          problem: installationFailure(error).message,
-        );
-      }
-    }
+    final inspected = await Future.wait([
+      for (final source in project.sources)
+        () async {
+          try {
+            return (source, await _provider(project, source).inspect(project));
+          } on Exception catch (error) {
+            return (
+              source,
+              SourceInspection(problem: installationFailure(error).message),
+            );
+          }
+        }(),
+    ]);
+    final states = <InstallationSource, SourceInspection>{
+      for (final (source, state) in inspected) source: state,
+    };
     // Each command runs what its own launcher names: another project's
     // launcher, or one left from an earlier selection, is not this selection.
     final (:launchers, :paths, :problems) = store.routing(project, environment);
