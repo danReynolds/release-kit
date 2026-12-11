@@ -743,7 +743,14 @@ class _UseScreenState extends State<UseScreen> {
             : model.available[_focused?.$1]?.error ?? '',
         failed: model.failed,
         positive: model.outcomes.isNotEmpty && !model.failed && !model.busy,
-        hint: '↑↓ source · ←→ action · Tab move · Enter activate',
+        hint: switch (_focusedLocalState()) {
+          final localState?
+              when model.canUse(localState, InstallationSource.local) =>
+            '↑↓ source · ←→ action · l ${model.isLocalLive(localState) ? 'Compiled' : 'Live'}'
+                '${localState.sources[InstallationSource.local]?.installation != null ? ' · b Rebuild' : ''}'
+                ' · Enter activate',
+          _ => '↑↓ source · ←→ action · Tab move · Enter activate',
+        },
         actions: [
           for (final state in model.states)
             if (_focused?.$1.$1 == state.project.name &&
@@ -759,21 +766,6 @@ class _UseScreenState extends State<UseScreen> {
             appearance: ButtonAppearance.plain,
             onPressed: model.closing ? null : model.checkAll,
           ),
-          if (_focusedLocalState() case final localState?
-              when model.canUse(localState, InstallationSource.local)) ...[
-            MatrixButton(
-              text: model.isLocalLive(localState) ? 'l Compiled' : 'l Live',
-              appearance: ButtonAppearance.plain,
-              onPressed: _toggleFocusedLive,
-            ),
-            if (localState.sources[InstallationSource.local]?.installation !=
-                null)
-              MatrixButton(
-                text: 'b Rebuild',
-                appearance: ButtonAppearance.plain,
-                onPressed: _rebuildFocusedLocal,
-              ),
-          ],
           MatrixButton(
             focusNode: _doneFocus,
             text: model.busy ? 'Esc Cancel' : 'Esc Done',
