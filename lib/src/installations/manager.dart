@@ -1,3 +1,4 @@
+import 'local.dart';
 import 'model.dart';
 import '../engine/version.dart';
 import 'provider.dart';
@@ -6,14 +7,28 @@ import 'store.dart';
 /// One change to a project's installations: what `rk use`, `rk install` and
 /// `rk uninstall` ask for, and what the picker queues.
 final class Operation {
-  Operation(this.project, this.source, this.action, {this.release})
-    : assert(release == null || action == InstallationAction.install);
+  Operation(
+    this.project,
+    this.source,
+    this.action, {
+    this.release,
+    this.live,
+    this.forceRebuild = false,
+  }) : assert(release == null || action == InstallationAction.install);
   final ExecutableProject project;
   final InstallationSource source;
   final InstallationAction action;
 
   /// The checked version Install, Update and `--latest` install.
   final AvailableInstallation? release;
+
+  /// Optional override for Local source mode (`true` = live `dart run`,
+  /// `false` = compiled snapshot). Null inherits the provider's default.
+  final bool? live;
+
+  /// When true on Local compiled switches, bypasses clean-commit snapshot
+  /// reuse and compiles fresh.
+  final bool forceRebuild;
   final cancellation = InstallationCancellation();
 }
 
@@ -150,7 +165,17 @@ class InstallationManager {
           source == InstallationSource.local ||
           (release != null && installation.version != release.version)) {
         cancellation.check();
-        installation = await provider.install(project, release, progress);
+        installation =
+            provider is LocalInstallationProvider &&
+                (operation.live != null || operation.forceRebuild)
+            ? await provider.installWithOptions(
+                project,
+                release,
+                progress,
+                live: operation.live ?? provider.live,
+                forceRebuild: operation.forceRebuild,
+              )
+            : await provider.install(project, release, progress);
       }
       if (action == InstallationAction.install && release == null) {
         store.retire(project, installation);

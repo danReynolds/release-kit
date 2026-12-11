@@ -190,6 +190,13 @@ class UsePicker extends Notifier {
       (source == InstallationSource.local ||
           state.sources[source]!.installation != null);
 
+  bool isLocalLive(ProjectInstallations state) {
+    final installation = state.sources[InstallationSource.local]?.installation;
+    return installation != null &&
+        installation.checkout == null &&
+        installation.location == state.project.directory;
+  }
+
   Future<void> choose(
     ProjectInstallations state,
     InstallationSource source,
@@ -197,6 +204,31 @@ class UsePicker extends Notifier {
     if (canUse(state, source)) {
       await _run(Operation(state.project, source, InstallationAction.use));
     }
+  }
+
+  Future<void> toggleLocalLive(ProjectInstallations state) async {
+    if (!canUse(state, InstallationSource.local)) return;
+    await _run(
+      Operation(
+        state.project,
+        InstallationSource.local,
+        InstallationAction.use,
+        live: !isLocalLive(state),
+      ),
+    );
+  }
+
+  Future<void> rebuildLocal(ProjectInstallations state) async {
+    if (!canUse(state, InstallationSource.local)) return;
+    await _run(
+      Operation(
+        state.project,
+        InstallationSource.local,
+        InstallationAction.use,
+        live: false,
+        forceRebuild: true,
+      ),
+    );
   }
 
   Future<void> download(
@@ -477,6 +509,8 @@ class _UseScreenState extends State<UseScreen> {
                 ? 'Other checkout'
                 : installation?.checkout != null
                 ? '${installation!.version} compiled'
+                : installation != null
+                ? '${installation.version} live'
                 : 'This checkout')
           : installation?.version ??
                 (inspection.problem == null ? 'Not installed' : 'Unavailable'),
@@ -539,6 +573,22 @@ class _UseScreenState extends State<UseScreen> {
     if (state != null) model.requestRemoval(state, key.$2);
   }
 
+  ProjectInstallations? _focusedLocalState() {
+    final key = _focused?.$1;
+    if (key == null || key.$2 != InstallationSource.local) return null;
+    return model.states.where((s) => s.project.name == key.$1).firstOrNull;
+  }
+
+  void _toggleFocusedLive() {
+    final state = _focusedLocalState();
+    if (state != null) unawaited(model.toggleLocalLive(state));
+  }
+
+  void _rebuildFocusedLocal() {
+    final state = _focusedLocalState();
+    if (state != null) unawaited(model.rebuildLocal(state));
+  }
+
   _ActionKey? get _current =>
       _actions.entries.where((entry) => entry.value.hasFocus).firstOrNull?.key;
 
@@ -586,6 +636,8 @@ class _UseScreenState extends State<UseScreen> {
     KeyBinding(KeySequence.right, onTrigger: (_) => _moveAction(1)),
     KeyBinding(KeySequence.u, onTrigger: (_) => _removeFocused()),
     KeyBinding(KeySequence.r, onTrigger: (_) => model.checkAll()),
+    KeyBinding(KeySequence.l, onTrigger: (_) => _toggleFocusedLive()),
+    KeyBinding(KeySequence.b, onTrigger: (_) => _rebuildFocusedLocal()),
   ];
 
   /// A row's action button. Focus is keyed by the kind of action: when Use
@@ -707,6 +759,21 @@ class _UseScreenState extends State<UseScreen> {
             appearance: ButtonAppearance.plain,
             onPressed: model.closing ? null : model.checkAll,
           ),
+          if (_focusedLocalState() case final localState?
+              when model.canUse(localState, InstallationSource.local)) ...[
+            MatrixButton(
+              text: model.isLocalLive(localState) ? 'l Compiled' : 'l Live',
+              appearance: ButtonAppearance.plain,
+              onPressed: _toggleFocusedLive,
+            ),
+            if (localState.sources[InstallationSource.local]?.installation !=
+                null)
+              MatrixButton(
+                text: 'b Rebuild',
+                appearance: ButtonAppearance.plain,
+                onPressed: _rebuildFocusedLocal,
+              ),
+          ],
           MatrixButton(
             focusNode: _doneFocus,
             text: model.busy ? 'Esc Cancel' : 'Esc Done',

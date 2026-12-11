@@ -18,8 +18,11 @@ import 'package:rk/src/engine/resolve.dart';
 import 'package:rk/src/engine/stage.dart';
 import 'package:rk/src/engine/tools.dart';
 import 'package:rk/src/engine/version.dart';
+import 'package:rk/src/installations/manager.dart';
+import 'package:rk/src/installations/model.dart';
 import 'package:rk/src/output/output.dart';
 import 'package:rk/src/targets/pub_dev/client.dart';
+import 'package:rk/src/tui/use_picker.dart';
 import 'package:test/test.dart';
 
 import 'scripted_tools.dart';
@@ -459,5 +462,95 @@ publish = ["git-tag", "pub.dev"]
       final doc = jsonDecode(output.report.encode(exit: code)) as Map;
       expect(doc['problems'], isEmpty);
     });
+  });
+
+  group('rk use TUI live toggle and explicit rebuild', () {
+    test(
+      'UsePicker queues live-mode toggle and force-rebuild operations cleanly',
+      () async {
+        final scratch = Directory.systemTemp.createTempSync('rk-use-tui-');
+        addTearDown(() => scratch.deleteSync(recursive: true));
+        File('${scratch.path}/bin/tool.dart')
+          ..parent.createSync(recursive: true)
+          ..writeAsStringSync('void main() {}\n');
+        final tree = MemorySourceTree({
+          'pubspec.yaml': 'name: tool\nversion: 1.0.0\nexecutables:\n  tool:\n',
+        }, description: scratch.path);
+        final diagnostics = Diagnostics();
+        final resolution = Resolution.resolve(
+          ReleaseConfig.parse(
+            'schema = 3\n[release.cli]\nbinary.platforms = ["macos-arm64"]\n',
+            'release.toml',
+            diagnostics,
+          )!,
+          tree,
+          diagnostics,
+        )!;
+        final project = executableProjects(resolution, scratch.path).single;
+        final compiledState = ProjectInstallations(
+          project,
+          {
+            InstallationSource.local: SourceInspection(
+              installation: Installation(
+                source: InstallationSource.local,
+                version: '1.0.0',
+                checkout: scratch.path,
+                location: '/data/local/123',
+                commands: const {},
+              ),
+            ),
+          },
+          selected: InstallationSource.local,
+          resolvedCommands: const {'tool': '/data/bin/tool'},
+          currentSources: const {'tool': InstallationSource.local},
+          routing: const [],
+        );
+        final liveState = ProjectInstallations(
+          project,
+          {
+            InstallationSource.local: SourceInspection(
+              installation: Installation(
+                source: InstallationSource.local,
+                version: '1.0.0',
+                location: scratch.path,
+                commands: const {},
+              ),
+            ),
+          },
+          selected: InstallationSource.local,
+          resolvedCommands: const {'tool': '/data/bin/tool'},
+          currentSources: const {'tool': InstallationSource.local},
+          routing: const [],
+        );
+
+        final performed = <Operation>[];
+        final picker = UsePicker(
+          states: [compiledState],
+          refresh: () async => [compiledState],
+          check: (_, _, _) async => throw UnimplementedError(),
+          perform: (op, _) async {
+            performed.add(op);
+            return 'ok';
+          },
+          close: () {},
+        );
+        addTearDown(picker.dispose);
+
+        expect(picker.isLocalLive(compiledState), isFalse);
+        expect(picker.isLocalLive(liveState), isTrue);
+
+        await picker.toggleLocalLive(compiledState);
+        expect(performed.last.live, isTrue);
+        expect(performed.last.forceRebuild, isFalse);
+
+        await picker.toggleLocalLive(liveState);
+        expect(performed.last.live, isFalse);
+        expect(performed.last.forceRebuild, isFalse);
+
+        await picker.rebuildLocal(compiledState);
+        expect(performed.last.live, isFalse);
+        expect(performed.last.forceRebuild, isTrue);
+      },
+    );
   });
 }

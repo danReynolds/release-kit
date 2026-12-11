@@ -126,13 +126,31 @@ class LocalInstallationProvider implements InstallationProvider {
     ExecutableProject project,
     AvailableInstallation? release,
     void Function(String) progress,
-  ) async {
-    if (!live) {
+  ) => installWithOptions(
+    project,
+    release,
+    progress,
+    live: live,
+    forceRebuild: false,
+  );
+
+  /// Installs or switches Local with explicit [live] and [forceRebuild]
+  /// overrides (used by the interactive `rk use` TUI for live toggling and
+  /// explicit rebuilds).
+  Future<Installation> installWithOptions(
+    ExecutableProject project,
+    AvailableInstallation? release,
+    void Function(String) progress, {
+    required bool live,
+    required bool forceRebuild,
+  }) async {
+    if (!live && !forceRebuild) {
       final staged = await _installStaged(project, progress);
       if (staged != null) return staged;
     }
     final source = live ? null : await _buildSource(project);
     if (!live &&
+        !forceRebuild &&
         source != null &&
         source.commit != null &&
         source.dirty == false) {
